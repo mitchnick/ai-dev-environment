@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Archive interactive Claude Code and Pi sessions as QMD-searchable Markdown.
+"""Archive interactive Claude Code, Pi, and Antigravity sessions as QMD-searchable Markdown.
 
 The harness adapters are intentionally thin. This script owns project-family
 routing, transcript parsing, idempotent file updates, the debounced QMD
-refresh, and the sessions/-scoped auto-commit so Claude Code and Pi produce
+refresh, and the sessions/-scoped auto-commit so all harnesses produce
 the same archive format.
 """
 
@@ -34,6 +34,10 @@ MUTATING_TOOL_NAMES = {
     "notebookedit",
     "functions.edit",
     "functions.write",
+    "write_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
 }
 MAX_REQUESTS = 30
 MAX_REQUEST_CHARS = 800
@@ -47,17 +51,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("claude-hook", help="Read Claude SessionEnd JSON from stdin and detach an archive worker")
+    sub.add_parser("agy-hook", help="Read Antigravity Stop hook JSON from stdin and detach an archive worker")
 
     archive = sub.add_parser("archive", help="Archive one transcript")
-    archive.add_argument("--harness", choices=("claude", "pi"), required=True)
+    archive.add_argument("--harness", choices=("claude", "pi", "agy"), required=True)
     archive.add_argument("--transcript", required=True)
     archive.add_argument("--session-id")
     archive.add_argument("--cwd")
     archive.add_argument("--no-qmd", action="store_true")
     archive.add_argument("--no-commit", action="store_true")
 
-    backfill = sub.add_parser("backfill", help="Archive existing supported Claude and Pi sessions")
-    backfill.add_argument("--harness", choices=("claude", "pi", "all"), default="all")
+    backfill = sub.add_parser("backfill", help="Archive existing supported Claude, Pi, and Antigravity sessions")
+    backfill.add_argument("--harness", choices=("claude", "pi", "agy", "all"), default="all")
     backfill.add_argument("--force", action="store_true")
     backfill.add_argument("--quarantine-stale", action="store_true", help="Rename non-root or obsolete .md records to .stale (requires --force)")
     backfill.add_argument("--no-qmd", action="store_true")
@@ -190,8 +195,10 @@ def block_tool_path(block: dict[str, Any]) -> str | None:
         return None
     args = block.get("input") if isinstance(block.get("input"), dict) else block.get("arguments")
     if not isinstance(args, dict):
+        args = block.get("args") if isinstance(block.get("args"), dict) else None
+    if not isinstance(args, dict):
         return None
-    path = args.get("path") or args.get("file_path") or args.get("notebook_path")
+    path = args.get("path") or args.get("file_path") or args.get("notebook_path") or args.get("Path") or args.get("TargetFile")
     return str(path) if isinstance(path, str) and path else None
 
 
@@ -390,12 +397,72 @@ def parse_claude(entries: list[dict[str, Any]], transcript: Path, requested_id: 
     }
 
 
+def parse_agy(entries: list[dict[str, Any]], transcript: Path, requested_id: str | None, requested_cwd: str | None) -> dict[str, Any] | None:
+    session_id = requested_id
+    if not session_id:
+        for parent in transcript.parents:
+            if re.fullmatch(r"[0-9a-fA-F-]{16,}", parent.name):
+                session_id = parent.name
+                break
+    if not session_id:
+        return None
+
+    requests: list[str] = []
+    assistant_texts: list[str] = []
+    summaries: list[str] = []
+    files: set[str] = set()
+    timestamps: list[str] = []
+    inferred_cwd = requested_cwd
+
+    for entry in entries:
+        ts = iso_timestamp(entry.get("created_at") or entry.get("timestamp"))
+        if ts:
+            timestamps.append(ts)
+        kind = entry.get("type")
+        if kind == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
+            raw = entry.get("content")
+            if isinstance(raw, str):
+                match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw, flags=re.DOTALL)
+                text = match.group(1) if match else raw
+                if text.strip():
+                    add_request(text, requests, summaries)
+        elif kind == "PLANNER_RESPONSE" and entry.get("source") == "MODEL":
+            content = entry.get("content")
+            if isinstance(content, str) and content.strip():
+                assistant_texts.append(content)
+            for tc in entry.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    path = block_tool_path(tc)
+                    if path:
+                        files.add(path)
+                        if not inferred_cwd and path.startswith("/"):
+                            inferred_cwd = str(Path(path).parent)
+
+    if not inferred_cwd:
+        return None
+    started = timestamps[0] if timestamps else None
+    updated = timestamps[-1] if timestamps else started
+    return {
+        "session_id": session_id,
+        "cwd": inferred_cwd,
+        "started": started,
+        "updated": updated,
+        "title": None,
+        "requests": requests,
+        "assistant_texts": assistant_texts,
+        "summaries": summaries,
+        "files": files,
+    }
+
+
 def parse_transcript(harness: str, transcript: Path, session_id: str | None, cwd: str | None) -> dict[str, Any] | None:
     entries = load_jsonl(transcript)
     if not entries:
         return None
     if harness == "pi":
         return parse_pi(entries, session_id, cwd)
+    if harness == "agy":
+        return parse_agy(entries, transcript, session_id, cwd)
     return parse_claude(entries, transcript, session_id, cwd)
 
 
@@ -741,6 +808,25 @@ def claude_hook() -> int:
     return 0
 
 
+def agy_hook() -> int:
+    try:
+        payload = json.load(sys.stdin)
+    except (json.JSONDecodeError, OSError):
+        return 0
+    transcript = payload.get("transcript_path") or payload.get("transcriptPath")
+    if not isinstance(transcript, str) or not transcript:
+        return 0
+    arguments = ["archive", "--harness", "agy", "--transcript", transcript]
+    session_id = payload.get("session_id") or payload.get("conversationId")
+    cwd = payload.get("cwd")
+    if isinstance(session_id, str) and session_id:
+        arguments.extend(["--session-id", session_id])
+    if isinstance(cwd, str) and cwd:
+        arguments.extend(["--cwd", cwd])
+    detached_process(arguments)
+    return 0
+
+
 def qmd_lock_path() -> Path:
     path = HOME / ".cache" / "agent-session-archive-qmd.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -818,6 +904,11 @@ def discover_transcripts(harness: str) -> Iterable[tuple[str, Path, str | None, 
                 continue
             session_id = path.stem if re.fullmatch(r"[0-9a-fA-F-]{16,}", path.stem) else None
             yield "claude", path, session_id, None
+    if harness in {"all", "agy"}:
+        for value in glob.iglob(str(HOME / ".gemini" / "antigravity-cli" / "brain" / "*" / ".system_generated" / "logs" / "transcript.jsonl")):
+            path = Path(value)
+            session_id = path.parents[2].name if len(path.parents) >= 3 and re.fullmatch(r"[0-9a-fA-F-]{16,}", path.parents[2].name) else None
+            yield "agy", path, session_id, None
 
 
 def backfill(harness: str, force: bool, refresh_qmd: bool, quarantine_stale: bool = False, commit: bool = True) -> int:
@@ -867,6 +958,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv or sys.argv[1:])
     if args.command == "claude-hook":
         return claude_hook()
+    if args.command == "agy-hook":
+        return agy_hook()
     if args.command == "archive":
         output = archive_one(
             args.harness,

@@ -24,6 +24,7 @@ The app's home is `~/.config/herdr-app/`. Read `herdr-app --skill` and the
 | `home/mods/pane-next`, `pane-prev` | Cycle focus through the tab's panes in layout order (wraps) |
 | `home/mods/pane-mover`, `pane-mover-tabs` | Re-split, swap, or move the focused pane to another tab, space, new tab or new space |
 | `home/mods/effort-cycle` | Runs `herdr-app-cycle-effort` detached for the focused terminal |
+| `home/mods/model-picker` | Routes Cmd+E by the focused terminal's foreground program: `/model` + Enter for Antigravity (`agy`), `alt+e` (Esc+E) for Claude Code, Codex, Pi, and other terminals |
 | `home/mods/arrange-wide`, `arrange-laptop` | Run `herdr-app-arrange wide`/`laptop` on the focused tab; a failure shows as a toast |
 | `home/mods/link-picker` | URLs the focused agent mentioned, from `herdr-app-links`; Enter opens, Ctrl+Y copies |
 | `home/mods/scrollback-search` | Searches the focused terminal's last 5000 lines (`hc read`); Enter copies the line |
@@ -146,6 +147,10 @@ The tab name is written to the core's `herdr-app` document with
 that tab's name changes. Each machine's hook writes its own core, so remote
 spaces work once the script, hooks and Pi extension are on that machine.
 
+**In Rex** the same script and hooks name Rex panes and tabs. When `REX_BLOCK` is set and the agent is that block's foreground program, the task name becomes the block's label, and the tab name becomes the window's label. The same rules apply as above. A label the script didn't set last counts as typed by hand. Rex's default `Window <id>` counts as a placeholder. State is kept in `rex-panes.json` and `rex-tabs.json` beside `tabs.json`.
+
+A Rex label outlives its program, so the leaving agent gives the pane its old label back: Claude through its SessionEnd hook (`install-hooks` adds it), Pi on quit. Codex finds its Rex pane through its screen, then by the Codex in that folder whose program status changed since the prompt. Codex can't say which pane a chat ended in, so a Codex pane keeps its name after Codex quits. See [`../rex/`](../rex/README.md).
+
 ```sh
 herdr-app-autoname try --cwd ~/Projects/myapp/app2 "the webhook double charges"   # names, no changes
 herdr-app-autoname status                     # the last 30 decisions
@@ -174,6 +179,7 @@ LaunchAgent ([SETUP section 10](../SETUP.md#account-usage)), does the fetching:
 | `~/.claude/usage-accounts/<email>.json` | The last reading for each Claude subscription |
 | `~/.claude/usage-accounts/.active` | The account `claude` runs as on this machine |
 | `~/.pi/agent/openai-usage-cache.json` | The last OpenAI reading, from Codex's account limits with Pi's login as a fallback |
+| `~/.gemini/antigravity-cli/usage-cache.json` | The last Antigravity reading, from `agy usage --json` |
 
 `/login` swaps one subscription for another here, and each keeps its last
 reading, so a subscription signed in nowhere goes stale rather than disappearing.
@@ -233,6 +239,7 @@ only draws and clicks. The same commands work in a terminal:
 
 ```sh
 herdr-app-servers status                 # every server, asked fresh
+herdr-app-servers status --cached        # keep each server's last health answer, however old (Rex's palette)
 herdr-app-servers restart app1           # one server
 herdr-app-servers stop myapp             # every server in the group that is on
 herdr-app-servers start myapp/app0 --wait

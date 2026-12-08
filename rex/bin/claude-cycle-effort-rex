@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# claude-cycle-effort-rex: advance a Claude Code block one reasoning-effort step, over rex.
+#
+# The Rex port of claude-cycle-effort-hc (herdr-app), itself a port of
+# ~/.local/bin/claude-cycle-effort. Same picker dance and safety contract; the
+# terminal is a Rex block, keys go through `rex send-key`, the screen comes
+# from `rex capture`, and the zoom goes through `rex zoom --on/--off`.
+#
+# It drives Claude Code's own ModelPicker: one right-arrow per press, and from
+# the top level it steps left back down to the lowest (newer pickers stop at
+# Max instead of wrapping), so presses cycle:
+#
+#   low -> medium -> high -> xhigh -> max -> low
+#
+# (ultracode, where the plan offers it, is stepped over unless
+#  --allow-ultracode is given.)
+#
+# Safety contract:
+#   * Never types into the draft; the draft and the model are preserved.
+#   * Sends nothing unless the block hosts Claude Code whose current model
+#     exposes an effort level.
+#   * No-ops if any picker or dialog already owns the block, so it can never
+#     confirm someone else's dialog or accept a model the user navigated to.
+#   * Only confirms after observing the effort actually change; otherwise it
+#     escapes out and leaves the session as it found it.
+#
+# Usage: claude-cycle-effort-rex --block <id> [--session <id>] [options]
+#   --block <id>       Full Rex block ID (block:<uuid>). Required.
+#   --session <id>     The session that holds it. Needed when it isn't the
+#                      session of $REX_BLOCK: rex resolves blocks per session.
+#   --scope session    Apply to this session only (default; picker key "s").
+#   --scope default    Also persist as the new default (picker key "enter").
+#   --allow-ultracode  Include ultracode in the cycle. Off by default:
+#                      ultracode is xhigh plus dynamic workflows, so it
+#                      changes behaviour and cost, not just depth.
+#   --skip-ultracode   Explicit form of the default.
+#   --no-zoom          Never zoom a short block to show the picker's effort row.
+#   --timeout <ms>     How long to wait for the picker (default 3000).
+#   --quiet            Suppress stdout.
+#
+# A short block truncates the picker and hides its effort row. The block is
+# then zoomed while the picker is open, unless it is already zoomed.
+#
+# Exit codes:
+#   0  effort advanced
+#   2  not applicable: not a Claude block, model has no effort, or a picker
+#      or dialog already owns input. Nothing was changed.
+#   3  another cycle is already running for this block
+#   4  bad arguments, rex unavailable, or a send failed
+set -uo pipefail
+
+BLOCK=""
+SESSION=""
+SCOPE="session"
+TIMEOUT=3000
+SKIP_ULTRACODE=1
+ALLOW_ZOOM=1
+QUIET=0
+
+LEVELS='low|medium|high|xhigh|max|ultracode'
+# The picker header as the picker renders it: alone on its line, near the
+# bottom of the screen. Prose in the transcript that merely mentions "Select
+# model" does not match, so a session discussing this feature still works.
+PICKER_RE='^[[:space:]]*Select model[[:space:]]*$'
+PICKER_TAIL=30
+# Rex runs actions with PATH=/usr/bin:/bin:/usr/sbin:/sbin, so find rex
+# without PATH too. Never a numbered Versions/ path: Current follows updates.
+REX="${REX_BIN:-}"
+if [ -z "$REX" ] && [ -n "${REX_BIN_DIR:-}" ] && [ -x "$REX_BIN_DIR/rex" ]; then
+	REX="$REX_BIN_DIR/rex"
+fi
+[ -n "$REX" ] || REX="$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")"
+ZOOMED_BY_US=0
+PICKER_IS_OURS=0
+
+say() { [ "$QUIET" -eq 1 ] || printf '%s\n' "$*"; }
+
+# Every rex call names the session: a full block ID only resolves inside it.
+rexs() { "$REX" "$@" ${SESSION:+-s "$SESSION"}; }
+keys() { rexs send-key -b "$BLOCK" "$@" >/dev/null 2>&1; }
+zoom() { rexs zoom -b "$BLOCK" "$1" >/dev/null 2>&1; }
+
+cleanup() {
+	# Never leave a picker we opened, or a zoom we applied, behind.
+	if [ "$PICKER_IS_OURS" -eq 1 ]; then
+		# Only send keys if the block still hosts the very process we opened
+		# the picker on. If the agent was replaced, its successor must not
+		# receive a stray escape.
+		local cur
+		cur="$(identity)"
+		if [ -n "${AGENT_SESSION:-}" ] && [ "${cur%%|*}" = "${AGENT_KIND:-}" ] \
+			&& [ "${cur#*|}" = "$AGENT_SESSION" ]; then
+			keys escape
+			sleep 0.2
+		fi
+		PICKER_IS_OURS=0
+	fi
+	[ "$ZOOMED_BY_US" -eq 1 ] && zoom --off
+	rm -rf "${LOCK:-/nonexistent}" 2>/dev/null
+}
+
+die() { [ "$QUIET" -eq 1 ] || printf '%s\n' "$1" >&2; exit "${2:-4}"; }
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--block) BLOCK="${2:-}"; shift 2 ;;
+		--session) SESSION="${2:-}"; shift 2 ;;
+		--scope) SCOPE="${2:-}"; shift 2 ;;
+		--timeout) TIMEOUT="${2:-}"; shift 2 ;;
+		--skip-ultracode) SKIP_ULTRACODE=1; shift ;;
+		--allow-ultracode) SKIP_ULTRACODE=0; shift ;;
+		--no-zoom) ALLOW_ZOOM=0; shift ;;
+		--quiet) QUIET=1; shift ;;
+		-h|--help) sed -n '2,49p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0 ;;
+		*) die "unknown argument: $1" 4 ;;
+	esac
+done
+
+[ -n "$BLOCK" ] || die "no block: pass --block" 4
+# Labels and ID suffixes can resolve to another block between calls.
+case "$BLOCK" in block:*) ;; *) die "--block takes a full block ID (block:<uuid>), not '$BLOCK'" 4 ;; esac
+[ -x "$REX" ] || command -v "$REX" >/dev/null 2>&1 || die "rex not found (tried '$REX'); set REX_BIN" 4
+case "$SCOPE" in session|default) ;; *) die "--scope must be session or default" 4 ;; esac
+
+# The visible screen only. `rex capture` adds the whole scrollback above it,
+# where an old picker or a transcript that quotes one could be read as live.
+# Without the row count it reads nothing, which every caller treats as a no.
+screen_rows() {
+	rexs block call -b "$BLOCK" size 2>/dev/null | sed -nE 's/.*"rows":[[:space:]]*([0-9]+).*/\1/p'
+}
+screen_text() {
+	local rows
+	rows="$(screen_rows)"
+	[ -n "$rows" ] || return 0
+	rexs capture -b "$BLOCK" 2>/dev/null | tail -n "$rows"
+}
+picker_open() { screen_text | tail -"$PICKER_TAIL" | grep -qaE "$PICKER_RE"; }
+
+# "<agent kind>|<the foreground pid>" for the target block. Rex returns argv0,
+# the executable's name and, for an interpreter, its script; never the rest.
+identity() {
+	rexs block call -b "$BLOCK" process 2>/dev/null | /usr/bin/env python3 -I -c '
+import sys, json, os
+try:
+	t = json.load(sys.stdin)
+except Exception:
+	sys.exit(1)
+fg = t.get("foreground") or {}
+kind = os.path.basename(fg.get("name") or "")
+for key in ("script", "argv0", "name", "invoked_path"):
+	name = os.path.basename(fg.get(key) or "").lstrip("-")
+	stem, suffix = os.path.splitext(name)
+	if name == "claude" or (stem == "claude" and suffix in (".js", ".mjs", ".cjs", ".ts")):
+		kind = "claude"
+		break
+print("%s|%s" % (kind, fg.get("pid", "")))
+' 2>/dev/null
+}
+
+# Whether the block is already zoomed in its window, by the layout or a layer.
+already_zoomed() {
+	rexs api call session.view 2>/dev/null | BLOCK="$BLOCK" /usr/bin/env python3 -I -c '
+import sys, json, os
+try:
+	view = json.load(sys.stdin)
+except Exception:
+	sys.exit(1)
+block = os.environ["BLOCK"]
+for window in view.get("windows") or []:
+	if block in (window.get("zoomed_block_id"), window.get("tiled_zoomed_block_id")):
+		sys.exit(0)
+sys.exit(1)
+' 2>/dev/null
+}
+
+# Effort as shown in the status footer. Rendered only while the picker is
+# closed, and only when the current model supports reasoning effort, which
+# is exactly the gate we want. The draft line is skipped so its text cannot
+# be mistaken for a level.
+footer_level() {
+	# Scan the bottom few separator lines rather than assuming the status line
+	# is last: the permission-mode line below it also carries "·" once it gains
+	# a "· <- N agents" suffix. Keep only a last field that is a real level.
+	screen_text | grep -a '·' | grep -av '^[[:space:]]*❯' | tail -6 \
+		| awk '{print $NF}' | grep -aE "^($LEVELS)$" | tail -1
+}
+
+# Effort as shown inside the open picker. A short block truncates the picker
+# and drops this row; we zoom to bring it back rather than guessing.
+picker_level() {
+	screen_text | grep -oaE '(Low|Medium|High|xHigh|Max|Ultracode) effort' \
+		| head -1 | sed 's/ effort$//' | tr 'A-Z' 'a-z'
+}
+
+# The ❯ cursor row must also carry the ✔ active marker, proving the cursor
+# still sits on the running model and that confirming cannot switch models.
+cursor_on_active_model() {
+	screen_text | grep -aE '❯[[:space:]]*[0-9]+\.' | head -1 | grep -qa '✔'
+}
+
+# Serialise presses on the same block. A rapid second press queues behind
+# the first rather than being dropped, so every press advances one step; only a
+# genuine pile-up past the deadline is refused.
+LOCK="${TMPDIR:-/tmp}/claude-cycle-effort-rex.$(printf '%s' "$BLOCK" | tr -c 'A-Za-z0-9' '_').lock"
+LOCK_WAIT_TICKS="${CLAUDE_CYCLE_EFFORT_LOCK_TICKS:-120}"   # ticks of 0.1s
+lock_tick=0
+until mkdir "$LOCK" 2>/dev/null; do
+	# Reclaim a lock orphaned by a killed run.
+	if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+		rm -rf "$LOCK" 2>/dev/null
+		continue
+	fi
+	lock_tick=$((lock_tick + 1))
+	[ "$lock_tick" -ge "$LOCK_WAIT_TICKS" ] \
+		&& die "cycles are queued more than ${LOCK_WAIT_TICKS}00ms deep for $BLOCK; dropping this press" 3
+	sleep 0.1
+done
+trap cleanup EXIT
+
+# ---- preflight: decide everything before sending a single key --------------
+
+IDENTITY="$(identity)" || die "cannot read block $BLOCK" 4
+[ -n "$IDENTITY" ] || die "cannot read block $BLOCK" 4
+AGENT_KIND="${IDENTITY%%|*}"
+AGENT_SESSION="${IDENTITY#*|}"
+
+[ "$AGENT_KIND" = "claude" ] || die "block $BLOCK runs '${AGENT_KIND:-nothing}', not claude; nothing sent" 2
+
+# A picker or dialog already owning input is a hard no-op: the user may have
+# navigated to another model, and confirming would change it.
+! picker_open || die "a picker already owns $BLOCK; nothing sent" 2
+
+FROM="$(footer_level)"
+[ -n "$FROM" ] || die "no effort indicator in $BLOCK (model has no effort, or a dialog owns it); nothing sent" 2
+
+# ---- open the picker -------------------------------------------------------
+
+open_picker() {
+	keys alt+e || die "rex send-key alt+e failed" 4
+	PICKER_IS_OURS=1
+	local waited=0
+	until picker_open; do
+		waited=$((waited + 100))
+		[ "$waited" -ge "$TIMEOUT" ] && die "model picker did not open for $BLOCK" 2
+		sleep 0.1
+	done
+}
+
+open_picker
+
+# A short block truncates the picker and hides the effort row. Zoom so the row
+# renders, because we refuse to confirm a change we cannot observe.
+if [ -z "$(picker_level)" ]; then
+	ROWS="$(screen_rows)"
+	keys escape
+	PICKER_IS_OURS=0
+	[ "$ALLOW_ZOOM" -eq 1 ] && ! already_zoomed \
+		|| die "effort row hidden in $BLOCK (${ROWS:-?} rows) and it can't be zoomed; nothing changed" 2
+	sleep 0.3
+	zoom --on && ZOOMED_BY_US=1
+	sleep 0.4
+	open_picker
+	[ -n "$(picker_level)" ] \
+		|| die "effort row never rendered in $BLOCK ($(screen_rows) rows zoomed); nothing changed" 2
+fi
+
+cursor_on_active_model \
+	|| die "picker cursor is not on the active model in $BLOCK; nothing changed" 2
+
+BEFORE="$(picker_level)"
+[ -n "$BEFORE" ] || die "cannot read current effort in $BLOCK; nothing changed" 2
+
+# ---- advance, and only then confirm ---------------------------------------
+
+keys right || die "rex send-key right failed" 4
+
+# Wait up to ~1.2s for the picker's level to move off $1; prints the level it shows.
+level_after() {
+	local now=""
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		sleep 0.12
+		now="$(picker_level)"
+		[ -n "$now" ] && [ "$now" != "$1" ] && break
+	done
+	printf '%s' "$now"
+}
+
+# Newer pickers stop at the top level instead of wrapping. From the top, step
+# left one level at a time, watching each step, down to the lowest; prints it.
+wrap_down() {
+	local at="$1" step
+	for _ in 1 2 3 4 5 6 7; do
+		keys left || return 1
+		step="$(level_after "$at")"
+		[ -n "$step" ] && [ "$step" != "$at" ] || break
+		at="$step"
+	done
+	printf '%s' "$at"
+}
+
+AFTER="$(level_after "$BEFORE")"
+if [ -z "$AFTER" ] || [ "$AFTER" = "$BEFORE" ]; then
+	case "$BEFORE" in max|ultracode) ;; *) die "effort did not change in $BLOCK; not confirming" 2 ;; esac
+	AFTER="$(wrap_down "$BEFORE")" || die "rex send-key left failed" 4
+fi
+[ -n "$AFTER" ] && [ "$AFTER" != "$BEFORE" ] \
+	|| die "effort did not change in $BLOCK; not confirming" 2
+
+if [ "$SKIP_ULTRACODE" -eq 1 ] && [ "$AFTER" = "ultracode" ]; then
+	keys right
+	NEXT="$(level_after ultracode)"
+	# Ultracode at the top: past it is the bottom.
+	if [ -z "$NEXT" ] || [ "$NEXT" = "ultracode" ]; then
+		NEXT="$(wrap_down ultracode)" || die "rex send-key left failed" 4
+	fi
+	[ -n "$NEXT" ] && [ "$NEXT" != "ultracode" ] || die "could not step past ultracode; not confirming" 2
+	AFTER="$NEXT"
+fi
+
+# The block must still host the same Claude process we inspected in
+# preflight. Compare kind and pid only: zooming legitimately changes the rows.
+NOW="$(identity)"
+[ "${NOW%%|*}" = "$AGENT_KIND" ] && [ "${NOW#*|}" = "$AGENT_SESSION" ] \
+	|| die "block $BLOCK changed agent mid-cycle; not confirming" 2
+
+cursor_on_active_model || die "picker cursor moved off the active model; not confirming" 2
+
+case "$SCOPE" in session) ACCEPT=s ;; default) ACCEPT=enter ;; esac
+keys "$ACCEPT" || die "rex send-key $ACCEPT failed" 4
+
+CLOSED=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+	sleep 0.12
+	picker_open || { CLOSED=1; break; }
+done
+if [ "$CLOSED" -eq 1 ]; then
+	PICKER_IS_OURS=0
+else
+	die "picker did not close for $BLOCK" 2
+fi
+
+# The picker is authoritative. The footer collapses ultracode to "xhigh",
+# so it is only a health check that the session came back up.
+[ -n "$(footer_level)" ] || say "warning: no effort shown in the footer after the change"
+
+say "effort: $BEFORE -> $AFTER ($SCOPE, $BLOCK)"

@@ -1,9 +1,10 @@
-// Claude and OpenAI subscription usage in the sidebar.
+// Claude, OpenAI, and Antigravity subscription usage in the sidebar.
 //
 // The Claude subscription signed in on this Mac comes first, its 5h, 7d and
 // Fable windows a row each with when each resets. Every other Claude
-// subscription is one row: its 7d window and its reset. OpenAI last. The
-// hover on any row has the details: every window, its reset, the reading's age.
+// subscription is one row: its 7d window and its reset. OpenAI and Antigravity
+// follow. The hover on any row has the details: every window, its reset, the
+// reading's age.
 //
 // ~/.local/bin/herdr-usage (a LaunchAgent, every two minutes) does the
 // fetching and keeps the last reading per account in
@@ -35,6 +36,7 @@ const RESET_W = 62;
 
 const accountsDir = () => `${home()}/.claude/usage-accounts`;
 const openaiCache = () => `${home()}/.pi/agent/openai-usage-cache.json`;
+const agyCache = () => `${home()}/.gemini/antigravity-cli/usage-cache.json`;
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -105,7 +107,43 @@ function openaiRow(data) {
   return row;
 }
 
-// The active Claude subscription first, the other Claude ones, then OpenAI.
+// Antigravity (`agy usage --json`) reports remaining_fraction per bucket.
+function antigravityRow(data) {
+  const groups = data?.command?.data?.groups;
+  if (!Array.isArray(groups)) return null;
+  const buckets = {};
+  for (const g of groups) {
+    for (const b of g?.buckets ?? []) {
+      if (b?.id) buckets[b.id] = b;
+    }
+  }
+  const fromBucket = (id) => {
+    const b = buckets[id];
+    if (!b || b.remaining_fraction == null || !Number.isFinite(Number(b.remaining_fraction))) return null;
+    const used = Math.max(0, Math.min(100, (1 - Number(b.remaining_fraction)) * 100));
+    const ms = toMs(b.reset_time);
+    return win(used, ms != null && ms > 0 ? ms : null);
+  };
+  const five = fromBucket("gemini-5h");
+  const week = fromBucket("gemini-weekly");
+  const thirdParty = fromBucket("3p-weekly");
+  if (!five && !week) return null;
+  return {
+    key: "antigravity",
+    provider: "Antigravity",
+    email: null,
+    name: "Gemini",
+    active: false,
+    host: null,
+    fetchedAt: toMs(data?.fetched_at),
+    five,
+    week,
+    fable: null,
+    thirdParty,
+  };
+}
+
+// The active Claude subscription first, the other Claude ones, Antigravity, then OpenAI.
 async function load() {
   const dir = accountsDir();
   let files = [];
@@ -126,6 +164,8 @@ async function load() {
       claudeRow(email, parseJSON(await readTextFile(`${dir}/${email}.json`)), email === active, names),
     ),
   );
+  const agy = antigravityRow(parseJSON(await readTextFile(agyCache())));
+  if (agy) rows.push(agy);
   const openai = openaiRow(parseJSON(await readTextFile(openaiCache())));
   if (openai) rows.push(openai);
   return rows;
@@ -218,11 +258,14 @@ export default class Usage extends View {
   }
 
   tip(r, now) {
-    const lines = [r.email ?? "OpenAI (Codex)"];
+    const fallbackTitle = r.provider === "Antigravity" ? "Antigravity (Gemini)" : "OpenAI (Codex)";
+    const lines = [r.email ?? fallbackTitle];
     const source = r.active ? "signed in on this Mac" : r.host ? `signed in on ${r.host}` : null;
     if (r.fetchedAt) lines.push(`Read ${age(now - r.fetchedAt)} ago${source ? `, ${source}` : ""}`);
     else lines.push("No reading yet");
-    for (const [label, w, kind] of [["5h", r.five, "five"], ["7d", r.week, "week"], ["Fable", r.fable, "week"]]) {
+    const list = [["5h", r.five, "five"], ["7d", r.week, "week"], ["Fable", r.fable, "week"]];
+    if (r.thirdParty?.pct > 0) list.push(["3P", r.thirdParty, "week"]);
+    for (const [label, w, kind] of list) {
       const s = shown(w, kind, now);
       if (!s) continue;
       // The hover has room for the time a weekly window resets, not just its day.

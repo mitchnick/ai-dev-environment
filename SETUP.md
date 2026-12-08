@@ -6,6 +6,8 @@ The goal is a working Herdr app environment (the Herdr desktop app with herdr-co
 
 The old terminal-UI Herdr 0.9.0 (config at `~/.config/herdr/config.toml`, run inside Ghostty) is **legacy**. A new machine does not install it. Its steps are kept, unchanged, in [Appendix L](#appendix-l-legacy-herdr-090-tui) for a machine that still runs it.
 
+[Rex](https://www.superlogical.com/rex/docs), a terminal multiplexer, can run beside the Herdr app or replace it. It carries the same keys and the customizations ported from the Herdr app. Install it with [Appendix R](#appendix-r-rex), after sections 1–12.
+
 **Completion means passing section 11 and producing section 12's handoff.** Copying files alone is not completion. A missing credential, unavailable package, failed check, or untested UI behavior remains a named outstanding item. Do not claim an exact replica when an excluded component is missing.
 
 This guide was audited against the repository on September 17, 2026; the Herdr app sections (3, 6, 7, 10, 11) were added and rehearsed on November 3, 2026. The repository contains configuration and source, not a bootable machine image. Package registries, provider model access, and upstream applications can change. A clean-machine installation and the physical keyboard, sound, and notification checks must still be performed on the destination Mac.
@@ -269,11 +271,12 @@ Before launching Claude, edit the installed preferences as needed:
 
 - Remove or adapt `Read(~/Projects/cribbage/**)` and `Bash(langsmith:*)` if irrelevant.
 - The OTLP endpoint `http://127.0.0.1:1738` has no collector here. Remove `CLAUDE_CODE_ENABLE_TELEMETRY` and the three `OTEL_*` entries unless restoring that collector separately.
-- Do not set `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` in `settings.json`; remove it when merging an existing file. The same switch also stops Claude Code's OSC 7501 status reports, and herdr-core lists agents from those reports, so Claude would never appear in the Herdr app's Agents list. Keep titles off everywhere else (Ghostty, the legacy Herdr) from `~/.zshenv` instead. Run `save_existing "$HOME/.zshenv"`, then add this once:
+- Do not set `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` in `settings.json`; remove it when merging an existing file. The same switch also stops Claude Code's OSC 7501 status reports. herdr-core lists agents from those reports, so Claude would never appear in the Herdr app's Agents list, and Rex's activity view would never see it either. Keep titles off everywhere else (Ghostty, the legacy Herdr) from `~/.zshenv` instead. Run `save_existing "$HOME/.zshenv"`, then add this once:
 
   ```zsh
-  # Herdr app terminals (HC_TERMINAL_ID set) need Claude Code's status reports.
-  if [ -z "${HC_TERMINAL_ID:-}" ]; then
+  # Herdr app terminals (HC_TERMINAL_ID set) and Rex terminals (REX_BLOCK set)
+  # need Claude Code's status reports.
+  if [ -z "${HC_TERMINAL_ID:-}" ] && [ -z "${REX_BLOCK:-}" ]; then
     export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
   fi
   ```
@@ -295,6 +298,19 @@ put_file "$AI_ENV_REPO/codex/config/themes/claude-nerd.tmTheme" "$HOME/.codex/th
 Keep the shared instruction link from section 4. Check that the configured `gpt-6-astra` model is available to the logged-in account. The `features.hooks = true` preference neither installs hooks nor supplies the instruction bridge. Do not claim skill discovery automation is active merely because this preference is enabled.
 
 For stock Codex, `/model` is the model picker. Section 9 installs the managed patch for Cmd+E and full Cmd+Shift+E cycling. In the Herdr app, section 6's `herdr-app-cycle-effort` automatically selects a compatible effort key for each session.
+
+### Antigravity CLI (`agy`)
+
+```sh
+mkdir -p "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/config"
+ln -sfn "$HOME/.claude/CLAUDE.md" "$HOME/.gemini/AGENTS.md"
+new_config "$AI_ENV_REPO/antigravity/config/settings.json" "$HOME/.gemini/antigravity-cli/settings.json"
+put_file "$AI_ENV_REPO/antigravity/custom/statusline/statusline.sh" "$HOME/.gemini/antigravity-cli/statusline.sh"
+put_file "$AI_ENV_REPO/antigravity/custom/statusline/title.sh" "$HOME/.gemini/antigravity-cli/title.sh"
+chmod +x "$HOME/.gemini/antigravity-cli/statusline.sh" "$HOME/.gemini/antigravity-cli/title.sh"
+```
+
+Add `antigravity/config/aliases.sh` (`gm="agy --dangerously-skip-permissions"`, overriding Oh My Zsh's `gm='git merge'`) to `~/.zshrc` if you want the permission-bypass alias. Antigravity keeps built-in `search_web` enabled (unlike Claude Code's `WebSearch` deny) so Gemini calls Google Search natively. MCP servers (`agy mcp add ...`), local hooks (`~/.gemini/config/hooks.json`), and `~/.gemini/config/skills.json` are excluded from this repo and configured per machine.
 
 ## 6. Install the Herdr app setup
 
@@ -326,7 +342,7 @@ while IFS= read -r -d '' source; do
 done < <(git -C "$AI_ENV_REPO" ls-files -z -- herdr-app/home/)
 ```
 
-The loop installs the theme, the `main-plus` layout and eighteen mods. Only tracked files are copied, so a `gpui-kit.d.ts` or `jsconfig.json` that a check left in the checkout is skipped. When merging an existing `keys.json`, keep its sections and ask before replacing a key the owner already uses. The `layout:main-plus` section applies only while that layout shows.
+The loop installs the theme, the `main-plus` layout and nineteen mods. Only tracked files are copied, so a `gpui-kit.d.ts` or `jsconfig.json` that a check left in the checkout is skipped. When merging an existing `keys.json`, keep its sections and ask before replacing a key the owner already uses. The `layout:main-plus` section applies only while that layout shows.
 
 `main-plus` needs the `git-graph` and `automations` mods below; until they are installed, its Graph and Automations panels report errors. Its Usage block says "No usage readings yet" until [section 10](#account-usage) starts `herdr-usage`; that is not an error.
 
@@ -869,7 +885,7 @@ Use scratch spaces, tabs and harmless drafts. Record actual observations, not ju
 
 - [ ] All three harnesses open in Herdr app terminals with no unresolved config or extension errors, correct theme, and a usable authenticated model. If a minimal model request is made, it returns successfully; otherwise model execution remains unverified.
 - [ ] Claude statusline displays directory/branch/context/model/effort as applicable; font glyphs are legible. Pi footer and its active-pane cursor work without duplicate cursors when changing focus.
-- [ ] Pi `/model-effort` and Cmd+E open the model/effort picker. Claude Cmd+E opens its picker. Codex `/model` works; Cmd+E also works with the managed patch. In the Herdr app, Cmd+E reaches the terminal as Esc+E.
+- [ ] Pi `/model-effort` and Cmd+E open the model/effort picker. Claude Cmd+E opens its picker. Codex `/model` works; Cmd+E also works with the managed patch. In the Herdr app, Cmd+E sends `/model` + Enter to Antigravity (`agy`) and Esc+E to other terminals.
 - [ ] Cmd+Shift+E changes effort exactly once, preserves the current draft/cursor/model, and behaves correctly in each harness. Stock Codex's limited route is distinguished from patched full wrapping. Canceling a picker preserves the draft. A failure is logged to `$TMPDIR/herdr-app-cycle-effort.log`.
 - [ ] Cmd+D / Cmd+Shift+D split; Cmd+T creates a tab; Cmd+] / Cmd+[ cycle panes; Cmd+Ctrl+Arrow moves focus; Cmd+Shift+Arrow swaps; Cmd+Alt+Shift+Left/Right moves a tab one slot; Cmd+1..9 and Cmd+Alt+1..9 select tabs and spaces; Cmd+Shift+P and Cmd+G open the picker; Cmd+B toggles the sidebar.
 - [ ] Pane mover: Cmd+M opens the tab list and Cmd+Shift+M the full menu. A scratch pane moves to another tab and to a new space, and its program keeps running.
@@ -901,7 +917,7 @@ Leave a private setup report containing:
 Rollback is per component, not a wholesale replacement of HOME:
 
 - Restore reviewed config files from `AI_ENV_BACKUP`; remove only newly created files listed in the report. Preserve credentials and unrelated changes made after setup. Remove/revert only the shell source lines added here.
-- Herdr app files: switch away first (`herdr-app do layout.switch --name main`), then restore `settings.json` and `keys.json` from `AI_ENV_BACKUP`. Remove only what section 6 installed: the eighteen exported mod folders, `mods/git-graph`, `mods/automations`, `layouts/main-plus.json` and the theme. Never delete `~/.config/herdr-app` wholesale; the rest is the app's own.
+- Herdr app files: switch away first (`herdr-app do layout.switch --name main`), then restore `settings.json` and `keys.json` from `AI_ENV_BACKUP`. Remove only what section 6 installed: the nineteen exported mod folders, `mods/git-graph`, `mods/automations`, `layouts/main-plus.json` and the theme. Never delete `~/.config/herdr-app` wholesale; the rest is the app's own.
 - Run `herdr-app-autoname remove-hooks` and delete `~/.pi/agent/extensions/herdr-app-autoname.ts` before removing the helpers. Tab names it wrote stay; its state is in `~/.local/state/herdr-app-autoname/`.
 - Before removing `herdr-app-servers`, stop the servers it started (`herdr-app-servers stop <group>` for each group); they run in its own tmux server, `tmux -L herdr-servers`. Its state is in `~/.local/state/herdr-app-servers/`. Keep `~/.config/herdr-app-servers/projects.json` unless the owner asks otherwise.
 - Remove only the eight Herdr helpers from `~/.local/bin`, and restore `ghostty-quad`/`ghostty-dual` from the backup if they were replaced.
@@ -927,7 +943,10 @@ Use this table when adding files. Every new runtime file, dependency, or config 
 | `claude-code/custom/workflows/` | `~/.claude/workflows/`; runtime availability must be checked | 4, 10 |
 | `codex/config/` | `~/.codex/`, shared instruction link, theme; alias via shell config | 4, 5, 7 |
 | `codex/patches/` | tested source build and managed launcher outside npm | 9 |
-| `ghostty/config/`, `ghostty/helpers/` | `~/.config/ghostty/config`, shell aliases, `~/.local/bin/`; helpers prefer `herdr-app-grid` | 7, 11 |
+| `ghostty/config/`, `ghostty/helpers/` | `~/.config/ghostty/config`, shell aliases, `~/.local/bin/`; helpers prefer `rex-grid`, then `herdr-app-grid` | 7, 11, R |
+| `rex/config/` | copied into `~/.config/rex/`; `init.lua` merged, never symlinked | R |
+| `rex/bin/` | `~/.local/bin/` | R |
+| `rex/tests/` | stay in the repo; run from `rex/tests` | R |
 | `herdr-app/home/` | copied into `~/.config/herdr-app/`; `settings.json` and `keys.json` merged, never symlinked | 6, 7, 11 |
 | `herdr-app/bin/` | `~/.local/bin/` | 6, 11 |
 | `herdr-app/automations/` | `~/.config/herdr/plugins/config/dnzzl.automations/`; login service optional | 6, 10 |
@@ -945,6 +964,75 @@ Use this table when adding files. Every new runtime file, dependency, or config 
 | `pi/helpers/` | `~/.local/bin/`; archive activation separate; `herdr-usage` fetches for the app's Usage block and feeds the legacy sidebar | 7, 10, L5 |
 | Both `EXTERNAL-EXTENSIONS.md` inventories | install/reconcile package and marketplace state through each manager | 8 |
 | `README.md`, `SHORTCUTS.md`, `LICENSE`, development/test/demo metadata | reference material in permanent checkout | 11, 12 |
+
+## Appendix R. Rex
+
+[Rex](https://www.superlogical.com/rex/docs) runs beside the Herdr app or replaces it. [`rex/README.md`](rex/README.md) explains what was ported and how it differs from Herdr. Run this after sections 1–12. It reuses section 6's `herdr-app-autoname` and `herdr-app-servers`, section 7's Pi extension and Ghostty helpers, and section 4's `~/.zshenv` snippet, which keeps Claude's status reports on in Rex.
+
+### R1. Install Rex
+
+Install Rex for Mac from the [installation page](https://www.superlogical.com/rex/docs/installation). It is in beta. Open it once so its server starts. In its onboarding, choose **Install Rex for Agents**: that adds Rex's guide and a SessionStart hook for Claude Code and Codex. Codex then asks about the new hook on its next start; approve it under `/hooks`.
+
+Rex terminals put `rex` on `PATH`. Other shells reach it at `$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex`. Run the commands below in a Rex terminal.
+
+### R2. Scripts and config
+
+```sh
+for name in rex-cycle-effort claude-cycle-effort-rex agy-cycle-effort-rex rex-links rex-grid rex-git-view rex-usage; do
+  put_file "$AI_ENV_REPO/rex/bin/$name" "$HOME/.local/bin/$name" || break
+  chmod +x "$HOME/.local/bin/$name"
+done
+new_config "$AI_ENV_REPO/rex/config/init.lua" "$HOME/.config/rex/init.lua"
+for source in "$AI_ENV_REPO"/rex/config/modules/*.lua; do
+  put_file "$source" "$HOME/.config/rex/modules/$(basename "$source")" || break
+done
+rex config check
+rex config reload
+rex keymap --json | jq '.diagnostics'
+```
+
+`rex config check` must exit 0 with no error or warning lines, and the diagnostics must be `[]`. The Rex onboarding may already have written an `init.lua`. If `new_config` stops, merge its bindings into the exported file. The exported file wins where both bind a key.
+
+`herdr-app-autoname install-hooks` (section 6) also adds Claude Code's SessionEnd hook. In Rex it gives a pane its old name back when Claude quits. Run it again on a machine set up before that hook existed.
+
+Optional: `brew install lazygit` turns the git floats (Cmd+Shift+G and Cmd+Shift+H) from `less` snapshots into a live viewer.
+
+### R3. Appearance and alerts
+
+- **Theme:** in Rex's Settings > Theme, choose **Import** and pick `/Applications/Ghostty.app/Contents/Resources/ghostty/themes/Monokai Pro Spectrum`.
+- **Font:** set it by hand in Settings: MesloLGS Nerd Font Mono, size 14.
+- **Alerts:** open the command palette (Cmd+Shift+P) and run **Apply Herdr-style Alerts**. Blocked agents then ding and post a notification; finished and working agents show only on their tab.
+
+### R4. Checks
+
+Offline:
+
+```sh
+python3 -B -m unittest discover -s "$AI_ENV_REPO/rex/tests" -p 'test_*.py'
+/usr/bin/python3 -B -m unittest discover -s "$AI_ENV_REPO/rex/tests" -p 'test_*.py'
+```
+
+In a Rex terminal, the live suites. They run only in a session labelled `rextest…` and never touch real dev servers:
+
+```sh
+cd "$AI_ENV_REPO/rex/tests"
+S="$(rex new rextest-check --json | jq -r .session_id)"
+for f in test_layout.lua test_agents.lua test_live.lua test_servers_live.lua; do rex do -s "$S" "$f"; done
+rex kill "$S"
+```
+
+Interactive, on the destination Mac:
+
+- [ ] Cmd+M opens Rex's Move Pane to Tab picker; it doesn't minimize the window.
+- [ ] A new Claude Code tab shows a spinner while working. `rex block call -b "$REX_BLOCK" program_status` lists an `app=claude-code` record.
+- [ ] About five seconds after Claude's first message, the pane and the tab show a short lowercase task name, not Claude's own title.
+- [ ] Cmd+Shift+E steps the focused agent's effort. Cmd+E opens its model picker.
+- [ ] Cmd+Shift+K lists the links the agent mentioned. Enter opens one.
+- [ ] Cmd+Shift+R and Cmd+Ctrl+R arrange a 3-pane tab into columns.
+- [ ] Cmd+Shift+J lists the dev servers.
+- [ ] With Rex in the background, a blocked agent dings and posts a notification.
+
+Rollback: restore `~/.config/rex/` and the `~/.local/bin/` scripts from `$AI_ENV_BACKUP`, then run `rex config reload`. Removing `~/.config/rex/init.lua` returns Rex to its default keys.
 
 ## Appendix L. Legacy Herdr 0.9.0 (TUI)
 

@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# agy-cycle-effort-rex: advance an Antigravity CLI (agy) block one reasoning-effort step, over rex.
+#
+# Drives Antigravity CLI's interactive `/effort` timeline gauge (← / → + Enter).
+# From the highest available level, wraps back down to the lowest available level:
+#
+#   low -> medium -> high -> xhigh -> max -> low
+#
+# Safety contract (same as claude-cycle-effort-rex):
+#   * No-ops (exit 2) unless the block hosts `agy`.
+#   * No-ops if a dialog/overlay already owns the screen.
+#   * Serialises rapid presses per block with an atomic lock directory.
+#   * Escapes out cleanly on timeout or if the gauge cannot be confirmed.
+#
+# Usage: agy-cycle-effort-rex --block <id> [--session <id>] [--timeout <ms>] [--quiet]
+#
+# Exit codes:
+#   0  effort advanced
+#   2  not applicable (not agy, overlay already open, or fixed-effort model)
+#   3  another cycle is already running for this block
+#   4  bad arguments, rex unavailable, or send failed
+set -uo pipefail
+
+BLOCK=""
+SESSION=""
+TIMEOUT=3000
+QUIET=0
+
+PICKER_RE='Set Effort|Reasoning Effort|Select effort'
+LEVELS_RE='\b(low|medium|high|xhigh|max)\b'
+PICKER_TAIL=25
+
+REX="${REX_BIN:-}"
+if [ -z "$REX" ] && [ -n "${REX_BIN_DIR:-}" ] && [ -x "$REX_BIN_DIR/rex" ]; then
+	REX="$REX_BIN_DIR/rex"
+fi
+[ -n "$REX" ] || REX="$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")"
+PICKER_IS_OURS=0
+
+say() { [ "$QUIET" -eq 1 ] || printf '%s\n' "$*"; }
+rexs() { "$REX" "$@" ${SESSION:+-s "$SESSION"}; }
+keys() { rexs send-key -b "$BLOCK" "$@" >/dev/null 2>&1; }
+write_text() { rexs block call -b "$BLOCK" write --json "{\"data\":\"$1\"}" >/dev/null 2>&1 || rexs send-text -b "$BLOCK" "$1" >/dev/null 2>&1; }
+
+die() {
+	say "agy-cycle-effort-rex: $1" >&2
+	exit "${2:-4}"
+}
+
+identity() {
+	rexs block call -b "$BLOCK" process 2>/dev/null | /usr/bin/env python3 -I -c '
+import json, os, sys
+try:
+    fg = (json.load(sys.stdin) or {}).get("foreground") or {}
+except Exception:
+    fg = {}
+kind = ""
+for key in ("script", "argv0", "name", "invoked_path"):
+    val = fg.get(key) or ""
+    if not val:
+        continue
+    name = os.path.basename(val).lstrip("-")
+    if name == "agy":
+        kind = "agy"
+        break
+print("%s|%s" % (kind, fg.get("pid", "")))
+'
+}
+
+screen_text() { rexs capture -b "$BLOCK" --trim 2>/dev/null || true; }
+picker_open() { screen_text | tail -"$PICKER_TAIL" | grep -qaiE "$PICKER_RE"; }
+
+current_line() {
+	screen_text | tail -"$PICKER_TAIL" | grep -aiE "$LEVELS_RE" | tail -n 3
+}
+
+cleanup() {
+	if [ "$PICKER_IS_OURS" -eq 1 ]; then
+		local cur
+		cur="$(identity)"
+		if [ "$cur" = "$ORIGIN_ID" ] && picker_open; then
+			keys escape
+		fi
+		PICKER_IS_OURS=0
+	fi
+	[ -n "${LOCK:-}" ] && rm -rf "$LOCK" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--block)   BLOCK="${2:-}"; shift 2 ;;
+		--session) SESSION="${2:-}"; shift 2 ;;
+		--timeout) TIMEOUT="${2:-3000}"; shift 2 ;;
+		--quiet)   QUIET=1; shift ;;
+		*)         die "unknown argument: $1" 4 ;;
+	esac
+done
+
+[ -n "$BLOCK" ] || die "--block is required" 4
+[ -x "$REX" ] || die "rex binary not found: $REX" 4
+
+LOCK="${TMPDIR:-/tmp}/agy-cycle-effort-rex.$(printf '%s' "$BLOCK" | tr -c 'A-Za-z0-9' '_').lock"
+waited=0
+while ! mkdir "$LOCK" 2>/dev/null; do
+	waited=$((waited + 1))
+	[ "$waited" -lt 30 ] || { LOCK=""; die "cycles are queued too deep for $BLOCK" 3; }
+	sleep 0.1
+done
+
+ORIGIN_ID="$(identity)"
+AGENT_KIND="${ORIGIN_ID%%|*}"
+[ "$AGENT_KIND" = "agy" ] || die "block $BLOCK runs '${AGENT_KIND:-nothing}', not agy; nothing sent" 2
+
+if picker_open; then
+	die "effort picker already open in $BLOCK; leaving it alone" 2
+fi
+
+# Open Antigravity's interactive /effort gauge.
+rexs send-text -b "$BLOCK" "/effort" >/dev/null 2>&1 || die "failed to send /effort" 4
+keys enter || die "failed to submit /effort" 4
+PICKER_IS_OURS=1
+
+# Wait for the effort picker overlay to render.
+ticks=$((TIMEOUT / 100))
+[ "$ticks" -lt 5 ] && ticks=5
+opened=0
+for _ in $(seq 1 "$ticks"); do
+	if picker_open; then
+		opened=1
+		break
+	fi
+	sleep 0.1
+done
+
+if [ "$opened" -ne 1 ]; then
+	die "effort picker did not open (model may have fixed effort or prompt was busy)" 2
+fi
+
+before="$(current_line)"
+keys right || die "failed to send right arrow" 4
+sleep 0.12
+after="$(current_line)"
+
+if [ "$before" = "$after" ]; then
+	# Already at the rightmost (highest) level; step left back to the lowest.
+	for _ in 1 2 3 4; do
+		keys left || break
+		sleep 0.06
+	done
+fi
+
+keys enter || die "failed to confirm effort" 4
+PICKER_IS_OURS=0
+say "agy effort cycled in $BLOCK"
+exit 0

@@ -4,12 +4,14 @@ Public, sanitized configuration for an AI coding setup on macOS.
 
 **New machine or agent handoff: start with [SETUP.md](SETUP.md).** Work through it in order for installation, configuration, optional builds, missing integrations, verification, and rollback.
 
-See [Shortcuts](SHORTCUTS.md) for a copyable cheat sheet of Herdr, Ghostty, and Claude Code shortcuts and commands.
+See [Shortcuts](SHORTCUTS.md) for a copyable cheat sheet of Rex, Herdr, Ghostty, and Claude Code shortcuts and commands.
 
 | Folder | Contents |
 |---|---|
+| [`rex/`](rex/) | Rex: the Herdr app's keys and customizations ported as config, Lua actions, helper scripts and tests |
 | [`claude-code/`](claude-code/) | Preferences, global instructions, keybindings, aliases, statusline, workflow, plugins |
 | [`codex/`](codex/) | Model and reasoning preferences, terminal display, keybindings, theme, aliases, shared global instructions |
+| [`antigravity/`](antigravity/) | Antigravity CLI (`agy`) preferences, permissions, `gm` alias, statusline, terminal title, shared global instructions |
 | [`pi/`](pi/) | Preferences, keybindings, theme, custom extensions, helpers, npm extensions |
 | [`herdr-app/`](herdr-app/) | The Herdr desktop app: settings, keybindings, theme, layout, mods, helper scripts, automations config |
 | [`herdr/`](herdr/) | **Legacy** Herdr 0.9.0 TUI: preferences, keybindings, custom plugins, helpers, patches, external plugin |
@@ -28,4 +30,4 @@ See [Shortcuts](SHORTCUTS.md) for a copyable cheat sheet of Herdr, Ghostty, and 
 
 Copy only the files you want. Review paths and dependencies first.
 
-> `cc` uses `--dangerously-skip-permissions`; `cx` uses `--dangerously-bypass-approvals-and-sandbox`. Do not use these shortcuts unless you accept those risks.
+> `cc` uses `--dangerously-skip-permissions`; `cx` uses `--dangerously-bypass-approvals-and-sandbox`; `gm` uses `agy --dangerously-skip-permissions`. Do not use these shortcuts unless you accept those risks.

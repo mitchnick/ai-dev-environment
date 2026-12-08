@@ -1,0 +1,70 @@
+#!/bin/bash
+# rex-git-view graph|changes [dir]: the viewer in Rex's floating git panes (the
+# git_graph and git_changes actions in ~/.config/rex/modules/layout.lua).
+#   graph    the commit graph of every branch
+#   changes  the working tree's changes against HEAD, untracked files included
+# Uses lazygit, tig or gitui when one is installed. Otherwise plain git in less;
+# q closes the pane. REX_GIT_VIEW_PLAIN=1 skips the installed viewers.
+# Reads write nothing under .git (no optional locks, no index refresh).
+set -uo pipefail
+# Rex's server can start this with a bare PATH, which would miss Homebrew's viewers.
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
+
+mode="${1:-}"
+dir="${2:-$PWD}"
+case "$mode" in graph|changes) ;; *) echo "usage: rex-git-view graph|changes [dir]" >&2; exit 2 ;; esac
+cd "$dir" || exit 1
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "Not a git repository: $dir" >&2; exit 1; }
+cd "$root" || exit 1
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+if [ -z "${REX_GIT_VIEW_PLAIN:-}" ]; then
+	case "$mode" in
+	graph)
+		have lazygit && exec lazygit log
+		have tig && exec tig --all
+		;;
+	changes)
+		have lazygit && exec lazygit status
+		have gitui && exec gitui
+		have tig && exec tig status
+		;;
+	esac
+fi
+
+git() { command git --no-optional-locks -c core.fsmonitor=false -c diff.autoRefreshIndex=false "$@"; }
+# -+F and -+X override a LESS that would quit on a short page and close the pane.
+pager() { less -+F -+X -R -S -i -K; }
+colored_diff() { if have delta; then delta --paging=never; else cat; fi; }
+heading() { printf '\033[1m%s\033[0m  \033[2m%s\033[0m\n\n' "$1" "${root/#$HOME/~}"; }
+
+graph() {
+	heading "Git Graph"
+	git log --graph --date-order --decorate --color=always --exclude=refs/stash --all \
+		--format='%C(auto)%h%d %s %C(dim)%an, %ar%C(reset)' 2>&1
+}
+
+changes() {
+	heading "Git Changes"
+	git -c color.status=always status --short --branch --untracked-files=all 2>&1
+	echo
+	{
+		if git rev-parse --verify -q HEAD >/dev/null; then
+			git diff HEAD --color=always --no-ext-diff
+		else
+			git diff --cached --color=always --no-ext-diff
+			git diff --color=always --no-ext-diff
+		fi
+		# Untracked files, as additions. Capped so an unignored tree stays quick.
+		shown=0
+		git ls-files --others --exclude-standard -z |
+			while IFS= read -r -d '' file && [ "$shown" -lt 200 ]; do
+				shown=$((shown + 1))
+				git diff --no-index --color=always --no-ext-diff -- /dev/null "$file"
+			done
+	} 2>&1 | colored_diff
+	[ -n "$(git status --porcelain --untracked-files=all 2>/dev/null | head -n 1)" ] || echo "No changes."
+}
+
+"$mode" | pager

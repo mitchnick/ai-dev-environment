@@ -1,34 +1,50 @@
 #!/usr/bin/env python3
-"""herdr-app-autoname: name Herdr app panes and tabs from each chat's first message.
+"""herdr-app-autoname: name Herdr app or Rex panes and tabs from each chat's first message.
 
 When a Claude Code, Codex or Pi chat gets its first message, a small model
 (gpt-6.1-sol through Pi's openai-codex provider, so the Codex subscription pays)
 turns it into a 1-3 word task name. Then:
 
-  pane  the terminal gets the label autoname.task=<name>; the pane-plus header
-        shows it while an agent runs there.
+  pane  Herdr: the terminal gets the label autoname.task=<name>; the pane-plus
+        header shows it while an agent runs there.
+        Rex: the block's label (the pane header, what Rename Pane sets)
+        becomes <name>, unless it holds a name this script didn't set. A new
+        chat (/clear, a new session) or the agent leaving (SessionEnd) puts
+        back the label the pane had before.
   tab   "<checkout> - <name>" when the folder is one of several numbered
         checkouts (app0, app1 ... or api-1, api-2 ...), else "<name>". The tab
         is renamed only while it has no name, a placeholder name ("3", "3 -",
-        "app3 -") or the last name this script gave it. A name typed by hand
-        stays until it is cleared (tab.rename with "").
+        "app3 -", Rex's "Window 89abcdef") or the last name this script gave
+        it. A name typed by hand stays until it is cleared (Herdr: tab.rename
+        with ""; Rex: Rename Tab with an empty name).
 
 /clear and new chats start over; resumed chats keep their names. A first
 message with no task in it ("hi") leaves things alone and the next one counts.
 
-herdr-app has no API for this from another machine, so the tab name is written
-in the core's `herdr-app` document (doc.get / doc.set through `hc connect`),
-the same way herdr-app-arrange writes splits. The write is versioned and
-changes only that tab's name. Works on any machine with hc, including remote
-machines the app connects to.
+The backend follows the hook's environment: Rex when REX_BLOCK names a pane
+whose foreground program is the agent, else Herdr as before (HC_TERMINAL_ID or
+a herdr-core ancestor). Interactive Codex runs hooks in its app-server daemon
+with neither, so the worker looks for the Codex pane in Rex and herdr-core.
+
+herdr-app has no API for this from another machine, so the Herdr tab name is
+written in the core's `herdr-app` document (doc.get / doc.set through
+`hc connect`), the same way herdr-app-arrange writes splits. The write is
+versioned and changes only that tab's name. Works on any machine with hc,
+including remote machines the app connects to. Rex names go through the rex
+CLI (session.set_block_label / session.set_window_label) to the server in
+REX_SERVER, or the local one; the script never starts a Rex server.
 
 Usage:
-  herdr-app-autoname hook claude|codex|pi      hook JSON on stdin (SessionStart,
-                                               UserPromptSubmit); prints nothing
-  herdr-app-autoname try [--cwd DIR] TEXT      print the names it would use
-  herdr-app-autoname status                    recent decisions (the log)
+  herdr-app-autoname hook claude|codex|pi|agy  hook JSON on stdin (SessionStart,
+                                               UserPromptSubmit, SessionEnd);
+                                               prints nothing
+  herdr-app-autoname try [--cwd DIR] TEXT      print the names it would use, and
+                                               in Rex what this pane and tab would do
+  herdr-app-autoname status                    this pane's names, then recent
+                                               decisions (the log)
   herdr-app-autoname install-hooks             add its SessionStart and UserPromptSubmit
-                                               hooks to ~/.claude/settings.json and
+                                               hooks (and Claude's SessionEnd) to
+                                               ~/.claude/settings.json and
                                                ~/.codex/hooks.json (backs up; idempotent)
   herdr-app-autoname remove-hooks              take them out again
 
@@ -37,9 +53,11 @@ With ~/.local/state/herdr-app-autoname/debug present, the log also says why a
 hook did nothing.
 
 Environment: HERDR_AUTONAME_MODEL (default openai-codex/gpt-6.1-sol),
-HERDR_AUTONAME_PI (the pi executable), HERDR_AUTONAME_OFF=1 to disable.
+HERDR_AUTONAME_PI (the pi executable), HERDR_AUTONAME_OFF=1 to disable,
+REX_BIN (the rex executable).
 """
 
+import calendar
 import fcntl
 import json
 import os
@@ -62,6 +80,9 @@ If the message has no task in it (a greeting, a bare yes or no, a lone command w
 Reply with the name only."""
 # Processes that sit between an agent and its hook command.
 PASS_THROUGH = {"sh", "bash", "zsh", "dash", "fish", "env", "login", "nohup", "timeout"}
+REX_TERMINAL = "com.superlogical.terminal"
+REX_TIMEOUT = 5
+SCREEN_LINES = 400
 
 
 def hc_bin():
@@ -333,6 +354,310 @@ def rename_tab(tab_id, wanted, prefix):
 		return "layout kept changing; gave up"
 
 
+# ---- Rex --------------------------------------------------------------------
+#
+# A Herdr space is a Rex session, a tab is a window, a pane is a block. The
+# pane's name is the block's label and the tab's is the window's label, the
+# same labels Rename Pane and Rename Tab set. State: rex-panes.json maps a
+# block to the label this script gave it and the one it had before;
+# rex-tabs.json maps a window to the label this script gave it.
+
+class RexError(Exception):
+	pass
+
+
+def rex_bin():
+	for candidate in (os.environ.get("REX_BIN"), shutil.which("rex"),
+			str(Path.home() / "Library/Application Support/com.superlogical.rex/RexServer"
+				"/Versions/Current/Rex Server.app/Contents/MacOS/rex")):
+		if candidate and os.access(candidate, os.X_OK):
+			return candidate
+	return None
+
+
+def rex(args, parse=True, timeout=None):
+	"""Run the rex CLI; JSON out unless parse is False. Never starts a server."""
+	binary = rex_bin()
+	if not binary:
+		raise RexError("rex not found")
+	try:
+		result = run([binary, "--autostart=false", *args], timeout=timeout or REX_TIMEOUT)
+	except (OSError, subprocess.TimeoutExpired) as error:
+		raise RexError(f"rex {args[0]}: {error}")
+	if result.returncode != 0:
+		raise RexError(f"rex {' '.join(args[:3])}: {(result.stderr or result.stdout).strip()[:200]}")
+	if not parse:
+		return result.stdout
+	try:
+		return json.loads(result.stdout or "null")
+	except ValueError:
+		raise RexError(f"rex {' '.join(args[:3])}: not JSON")
+
+
+def rex_api(method, params):
+	return rex(["api", "call", method, json.dumps(params)])
+
+
+def view_blocks(view):
+	"""(window, block) for every block in a session.view answer."""
+	for window in (view or {}).get("windows") or []:
+		for layer in window.get("layers") or []:
+			for block in layer.get("blocks") or []:
+				yield window, block
+
+
+def rex_pane(block_id):
+	"""Where a block is now: its session, window and both labels, or None.
+
+	A full block ID names its session wherever it is, so this also follows a
+	pane that moved to another tab or session since the hook ran.
+	"""
+	try:
+		view = rex(["api", "call", "-s", block_id, "session.view"])
+	except RexError as error:
+		if "no open block has ID" in str(error):
+			return None
+		raise
+	for window, block in view_blocks(view):
+		if block.get("block_id") == block_id:
+			return {"session": view.get("session_id"), "window": window.get("window_id"),
+				"window_label": window.get("label") or "", "block": block_id,
+				"label": block.get("label") or "", "flavor": block.get("flavor") or "",
+				"terminal": block.get("creator_name") == REX_TERMINAL}
+	return None
+
+
+def rex_process(pane):
+	return rex(["block", "call", "-s", pane["session"], "-b", pane["block"], "process"]) or {}
+
+
+def rex_own_pane():
+	"""The Rex pane in REX_BLOCK with its foreground process, or None."""
+	block = os.environ.get("REX_BLOCK")
+	if not block:
+		return None
+	try:
+		pane = rex_pane(block)
+		if not pane or not pane["terminal"]:
+			return None
+		pane["foreground"] = rex_process(pane).get("foreground") or {}
+		return pane
+	except RexError as error:
+		debug("Rex pane lookup failed", block=block, error=str(error))
+		return None
+
+
+def short_id(full):
+	return (full or "")[-8:]
+
+
+def default_block_label(label, block_id, flavor):
+	"""A label nobody chose: a new block's flavor name, or the ID-based default."""
+	label = (label or "").strip()
+	short = (flavor or "").rsplit(".", 1)[-1]
+	return label == "" or label.lower() == short.lower() or label == f"Block {short_id(block_id)}"
+
+
+def rex_placeholder(label, prefix, window_id):
+	"""Herdr's placeholders, plus the label Rex gives a new tab."""
+	return placeholder(label, prefix) or (label or "").strip() == f"Window {short_id(window_id)}"
+
+
+def pane_choice(label, block_id, flavor, entry, task):
+	"""(the label to set or None, why) for naming a Rex pane after task."""
+	if label == task:
+		return None, "unchanged"
+	ours = bool(entry) and entry.get("name") == label
+	if not (ours or default_block_label(label, block_id, flavor)):
+		return None, f"kept manual name {label!r}"
+	return task, f"renamed from {label!r}"
+
+
+def tab_choice(label, window_id, prefix, owned_name, wanted):
+	"""(the label to set or None, why) for naming a Rex tab."""
+	if label == wanted:
+		return None, "unchanged"
+	if not (rex_placeholder(label, prefix, window_id) or owned_name == label):
+		return None, f"kept manual name {label!r}"
+	return wanted, f"renamed from {label!r}"
+
+
+def load_state(name):
+	try:
+		value = json.loads((STATE / name).read_text())
+		return value if isinstance(value, dict) else {}
+	except (OSError, ValueError):
+		return {}
+
+
+def save_state(name, value):
+	tmp = STATE / f"{name}.tmp"
+	tmp.write_text(json.dumps(value, indent=1, sort_keys=True))
+	tmp.replace(STATE / name)
+
+
+def rex_live_ids():
+	"""Every block and window ID on the server, or None when it can't say."""
+	try:
+		live = set()
+		for session in (rex(["ls", "--json"]) or {}).get("sessions") or []:
+			view = rex_api("session.view", {"session_id": session["session_id"]})
+			for window, block in view_blocks(view):
+				live.update((window.get("window_id"), block.get("block_id")))
+		return live
+	except (RexError, KeyError, TypeError):
+		return None
+
+
+def save_rex_state(panes, tabs):
+	live = rex_live_ids()
+	if live is not None:
+		panes = {k: v for k, v in panes.items() if k in live}
+		tabs = {k: v for k, v in tabs.items() if k in live}
+	save_state("rex-panes.json", panes)
+	save_state("rex-tabs.json", tabs)
+
+
+def rex_set_block_label(pane, label):
+	rex_api("session.set_block_label", {"session_id": pane["session"], "block_id": pane["block"],
+		"label": label})
+
+
+def rex_set_window_label(pane, label):
+	rex_api("session.set_window_label", {"session_id": pane["session"], "window_id": pane["window"],
+		"label": label})
+
+
+def rex_name(block_id, task, wanted, prefix):
+	"""Name the Rex pane and its tab unless a person named them. (where, pane, tab)."""
+	STATE.mkdir(parents=True, exist_ok=True)
+	with open(STATE / "lock", "w") as lock:
+		fcntl.flock(lock, fcntl.LOCK_EX)
+		pane = rex_pane(block_id)
+		if not pane:
+			return None, "pane gone", "pane gone"
+		panes, tabs = load_state("rex-panes.json"), load_state("rex-tabs.json")
+		entry = panes.get(block_id) or {}
+		label, pane_outcome = pane_choice(pane["label"], block_id, pane["flavor"], entry, task)
+		if label is not None:
+			try:
+				rex_set_block_label(pane, label)
+				ours = entry.get("name") == pane["label"] and "before" in entry
+				panes[block_id] = {"name": label, "before": entry["before"] if ours else pane["label"]}
+			except RexError as error:
+				pane_outcome = f"failed: {error}"
+		window = pane["window"]
+		label, tab_outcome = tab_choice(pane["window_label"], window, prefix, tabs.get(window), wanted)
+		if label is not None:
+			try:
+				rex_set_window_label(pane, label)
+				tabs[window] = label
+			except RexError as error:
+				tab_outcome = f"failed: {error}"
+		elif tab_outcome == "unchanged":
+			tabs[window] = wanted
+		save_rex_state(panes, tabs)
+		return pane, pane_outcome, tab_outcome
+
+
+def rex_restore(block_id):
+	"""Give the pane back the label it had before this script named it."""
+	STATE.mkdir(parents=True, exist_ok=True)
+	with open(STATE / "lock", "w") as lock:
+		fcntl.flock(lock, fcntl.LOCK_EX)
+		panes = load_state("rex-panes.json")
+		entry = panes.pop(block_id, None)
+		if not entry:
+			return "not ours"
+		pane = rex_pane(block_id)
+		if not pane:
+			outcome = "pane gone"
+		elif pane["label"] == entry.get("name"):
+			rex_set_block_label(pane, entry.get("before") or "")
+			outcome = f"restored {entry.get('before') or ''!r}"
+		else:
+			outcome = f"kept manual name {pane['label']!r}"
+		save_state("rex-panes.json", panes)
+		return outcome
+
+
+def rfc3339(text):
+	"""Seconds since the epoch for an RFC 3339 time such as Rex's updated_at, or None."""
+	match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)?", text or "")
+	if not match:
+		return None
+	seconds = calendar.timegm(time.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S"))
+	seconds += float(match.group(2) or 0)
+	zone = match.group(3) or "Z"
+	if zone != "Z":
+		offset = int(zone[1:3]) * 3600 + int(zone[4:6]) * 60
+		seconds -= offset if zone[0] == "+" else -offset
+	return seconds
+
+
+def is_codex(process):
+	"""Whether a Rex process description is Codex (the binary, or npm's codex.js)."""
+	return is_agent_process(process, "codex")
+
+
+def is_agent_process(process, harness="codex"):
+	"""Whether a Rex process description matches a given harness ('codex' or 'agy')."""
+	targets = ("codex", "codex.js") if harness == "codex" else ("agy",)
+	for key in ("script", "argv0", "name", "invoked_path", "path"):
+		base = os.path.basename(str((process or {}).get(key) or "")).lstrip("-").lower()
+		if base in targets:
+			return True
+	return False
+
+
+def rex_codex_panes(harness="codex"):
+	"""Every live Codex (or agy) pane on the Rex server, for find_codex_pane."""
+	try:
+		sessions = (rex(["ls", "--json"]) or {}).get("sessions") or []
+	except RexError:
+		return []
+	pool = []
+	for session in sessions:
+		try:
+			view = rex_api("session.view", {"session_id": session["session_id"]})
+		except (RexError, KeyError):
+			continue
+		for window, block in view_blocks(view):
+			if block.get("creator_name") != REX_TERMINAL:
+				continue
+			pane = {"session": view.get("session_id"), "window": window.get("window_id"),
+				"block": block.get("block_id")}
+			try:
+				foreground = rex_process(pane).get("foreground") or {}
+			except RexError:
+				continue
+			if is_agent_process(foreground, harness):
+				pool.append(rex_candidate(pane, foreground.get("cwd")))
+	return pool
+
+
+def rex_candidate(pane, cwd):
+	def screen():
+		try:
+			text = rex(["capture", "-s", pane["session"], "-b", pane["block"], "--trim"], parse=False)
+		except RexError:
+			return ""
+		return "\n".join(text.splitlines()[-SCREEN_LINES:])
+
+	def changed_since(since):
+		# Program status records (OSC 7501) carry the server's time of each report.
+		try:
+			records = (rex(["block", "call", "-s", pane["session"], "-b", pane["block"],
+				"program_status"]) or {}).get("records") or []
+		except RexError:
+			return False
+		times = [rfc3339(r.get("updated_at")) for r in records]
+		return any(t is not None and t >= since for t in times)
+
+	return {"job": {"backend": "rex", "block": pane["block"], "cwd": cwd},
+		"cwd": cwd, "screen": screen, "changed_since": changed_since}
+
+
 # ---- sessions ---------------------------------------------------------------
 
 def marker(harness, session):
@@ -368,6 +693,37 @@ def debug(reason, **fields):
 		log("hook skipped", reason=reason, **fields)
 
 
+def is_ancestor(pid):
+	"""Whether pid is one of this process's ancestors."""
+	table, current, seen = process_table(), os.getpid(), set()
+	while current in table and current not in seen and current > 1:
+		seen.add(current)
+		current = table[current][0]
+		if current == pid:
+			return True
+	return False
+
+
+def restore_rex_pane(harness, event):
+	"""In Rex, give a pane this script named its old label back, as a chat ends."""
+	block = os.environ.get("REX_BLOCK")
+	if not block or block not in load_state("rex-panes.json"):
+		return False
+	pane = rex_own_pane()
+	if not pane or not hosted_by(pane["foreground"].get("pid"), os.getppid()):
+		debug("not the Rex pane's foreground agent", harness=harness, hook_event=event, block=block)
+		return False
+	try:
+		outcome = rex_restore(block)
+	except RexError as error:
+		outcome = f"failed: {error}"
+	if outcome == "not ours":
+		debug("pane label not ours", harness=harness, hook_event=event, block=block)
+	else:
+		log("pane restored", backend="rex", block=block, outcome=outcome, harness=harness, hook_event=event)
+	return True
+
+
 def hook(harness):
 	if os.environ.get("HERDR_AUTONAME_OFF") == "1":
 		return
@@ -388,14 +744,21 @@ def hook(harness):
 				marker(harness, session).unlink()
 			except OSError:
 				pass
-			info = terminal_info()
-			if info and (info.get("labels") or {}).get(LABEL) and hosted_by(
-					(info.get("foreground") or {}).get("pid"), os.getppid()):
-				set_label(info["address"], "")
+			if not restore_rex_pane(harness, event):
+				info = terminal_info()
+				if info and (info.get("labels") or {}).get(LABEL) and hosted_by(
+						(info.get("foreground") or {}).get("pid"), os.getppid()):
+					set_label(info["address"], "")
 		elif source in ("resume", "fork"):
 			marker(harness, session).parent.mkdir(parents=True, exist_ok=True)
 			marker(harness, session).touch()
 		tidy_markers()
+		return
+
+	if event == "SessionEnd":
+		# Herdr shows the task only while an agent runs. A Rex label stays after
+		# its program exits, so the leaving agent gives the pane its label back.
+		restore_rex_pane(harness, event)
 		return
 
 	if event != "UserPromptSubmit":
@@ -405,29 +768,45 @@ def hook(harness):
 		return debug("empty prompt", harness=harness, keys=sorted(data))
 	if not claim(harness, session):
 		return debug("not the chat's first message", harness=harness, session=session)
-	job = {"harness": harness, "session": session, "terminal": None, "tab": None,
-		"cwd": data.get("cwd"), "prompt": prompt[:MAX_PROMPT], "since": time.time()}
-	info = terminal_info()
-	if info:
-		address = info["address"]
-		if info.get("parent"):
-			# Sub-agents started with `hc run` have no pane or tab of their own.
-			return debug("an hc sub-agent", harness=harness, terminal=address)
-		tab = (info.get("labels") or {}).get("herdr.tab")
-		if not tab:
-			return debug("terminal is not in a tab", harness=harness, terminal=address)
-		if not hosted_by((info.get("foreground") or {}).get("pid"), os.getppid()):
-			return debug("not the terminal's foreground agent", harness=harness, terminal=address,
-				foreground=(info.get("foreground") or {}).get("pid"), ppid=os.getppid())
-		job.update(terminal=address, tab=tab,
-			cwd=job["cwd"] or (info.get("foreground") or {}).get("cwd") or info.get("cwd"))
-	elif harness == "codex" and not os.environ.get("HC_TERMINAL_ID"):
-		# Interactive Codex runs hooks in its app-server daemon, away from the
-		# pane. The worker finds the pane by the prompt on its screen.
-		if not any(comm in ("herdr-core", "hc") for _, comm in process_table().values()):
-			return debug("herdr-core is not running", harness=harness)
+	job = {"harness": harness, "session": session, "backend": None, "terminal": None, "tab": None,
+		"block": None, "cwd": data.get("cwd"), "prompt": prompt[:MAX_PROMPT], "since": time.time()}
+	pane = rex_own_pane()
+	pane_pid = (pane or {}).get("foreground", {}).get("pid")
+	if pane and hosted_by(pane_pid, os.getppid()):
+		job.update(backend="rex", block=pane["block"], cwd=job["cwd"] or pane["foreground"].get("cwd"))
 	else:
-		return debug("not in a herdr-core terminal", harness=harness, ancestry=ancestry())
+		info = terminal_info()
+		if info:
+			address = info["address"]
+			if info.get("parent"):
+				# Sub-agents started with `hc run` have no pane or tab of their own.
+				return debug("an hc sub-agent", harness=harness, terminal=address)
+			tab = (info.get("labels") or {}).get("herdr.tab")
+			if not tab:
+				return debug("terminal is not in a tab", harness=harness, terminal=address)
+			if not hosted_by((info.get("foreground") or {}).get("pid"), os.getppid()):
+				return debug("not the terminal's foreground agent", harness=harness, terminal=address,
+					foreground=(info.get("foreground") or {}).get("pid"), ppid=os.getppid())
+			job.update(backend="herdr", terminal=address, tab=tab,
+				cwd=job["cwd"] or (info.get("foreground") or {}).get("cwd") or info.get("cwd"))
+		elif harness in ("codex", "agy") and not os.environ.get("HC_TERMINAL_ID") and not (
+				pane_pid and is_ancestor(pane_pid)):
+			# Interactive Codex and Antigravity can run hooks in a background daemon away
+			# from the pane. The worker finds the pane by the prompt on its screen.
+			if not any(comm in ("herdr-core", "hc", "rex") for _, comm in process_table().values()):
+				return debug("neither Rex nor herdr-core is running", harness=harness)
+		elif pane:
+			# An agent another agent started (a cross-review `codex exec`, a nested
+			# `claude -p`) shares the pane but must not rename it.
+			return debug("not the Rex pane's foreground agent", harness=harness, block=pane["block"],
+				foreground=pane_pid, ppid=os.getppid())
+		else:
+			return debug("not in a Rex or herdr-core terminal", harness=harness, ancestry=ancestry())
+	spawn_worker(job)
+
+
+def spawn_worker(job):
+	"""Name things in a detached worker, so the prompt never waits on the model."""
 	worker = subprocess.Popen([sys.executable, os.path.abspath(__file__), "worker"],
 		stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
 		start_new_session=True, close_fds=True, text=True)
@@ -439,42 +818,76 @@ def squash(text):
 	return re.sub(r"\s+", "", text or "")
 
 
-def same_folder(info, cwd):
-	where = (info.get("foreground") or {}).get("cwd") or info.get("cwd")
+def same_folder(where, cwd):
 	return bool(cwd and where) and os.path.realpath(where) == os.path.realpath(cwd)
 
 
-def find_codex_pane(prompt, cwd, since):
-	"""The live Codex pane this prompt was typed into, or None when unsure."""
-	listed = rpc("terminal.list", {})
-	pool = [t for t in (listed.get("terminals", []) if isinstance(listed, dict) else listed)
-		if t.get("state") == "live" and not t.get("parent")
-		and (t.get("labels") or {}).get("herdr.tab")
-		and (t.get("status") or {}).get("app") == "codex"]
+def herdr_codex_panes():
+	"""Every live Codex pane in herdr-core, for find_codex_pane."""
+	if not any(comm in ("herdr-core", "hc") for _, comm in process_table().values()):
+		return []  # don't wake the core
+	try:
+		listed = rpc("terminal.list", {})
+	except (DocError, OSError, ValueError, subprocess.SubprocessError):
+		return []
+	pool = []
+	for info in listed.get("terminals", []) if isinstance(listed, dict) else listed:
+		if (info.get("state") == "live" and not info.get("parent")
+				and (info.get("labels") or {}).get("herdr.tab")
+				and (info.get("status") or {}).get("app") == "codex"):
+			pool.append(herdr_candidate(info))
+	return pool
+
+
+def herdr_candidate(info):
+	def screen():
+		return run([hc_bin(), "read", info["address"], "--lines", str(SCREEN_LINES)], timeout=5).stdout
+
+	def changed_since(since):
+		return (info.get("status_ms") or 0) / 1000 >= since
+
+	cwd = (info.get("foreground") or {}).get("cwd")
+	return {"job": {"backend": "herdr", "terminal": info["address"], "tab": info["labels"]["herdr.tab"],
+		"cwd": cwd}, "cwd": cwd or info.get("cwd"), "screen": screen, "changed_since": changed_since}
+
+
+def find_codex_pane(prompt, cwd, since, harness="codex"):
+	"""The live Codex (or agy) pane, in Rex or herdr-core, this prompt was typed into.
+
+	Returns the job fields that place it, or None when unsure.
+	"""
+	pool = rex_codex_panes(harness) + (herdr_codex_panes() if harness == "codex" else [])
 	# The TUI shows a submitted prompt in its history. Wrapping and indent
 	# change the spacing, so compare without whitespace.
 	needle = squash(next((l for l in prompt.splitlines() if l.strip()), ""))[:60]
-	hits = []
-	for info in pool:
-		screen = run([hc_bin(), "read", info["address"], "--lines", "400"], timeout=5)
-		if len(needle) >= 8 and needle in squash(screen.stdout):
-			hits.append(info)
+	hits = [p for p in pool if len(needle) >= 8 and needle in squash(p["screen"]())]
 	if len(hits) > 1:
-		hits = [t for t in hits if same_folder(t, cwd)]
+		hits = [p for p in hits if same_folder(p["cwd"], cwd)]
 	if len(hits) == 1:
-		return hits[0]
+		return dict(hits[0]["job"], via="screen")
 	if hits:
 		return None
 	# A pasted prompt shows as a placeholder: fall back to the one Codex in
 	# that folder whose status changed since the prompt went in.
-	recent = [t for t in pool if same_folder(t, cwd) and (t.get("status_ms") or 0) / 1000 >= since - 5]
-	return recent[0] if len(recent) == 1 else None
+	recent = [p for p in pool if same_folder(p["cwd"], cwd) and p["changed_since"](since - 5)]
+	return dict(recent[0]["job"], via="status") if len(recent) == 1 else None
+
+
+def job_where(job):
+	"""The fields that say where a job's names go, for the log."""
+	if job.get("backend") == "rex":
+		where = {"backend": "rex", "block": job.get("block"), "harness": job["harness"]}
+	else:
+		where = {"terminal": job.get("terminal"), "tab": job.get("tab"), "harness": job["harness"]}
+	if job.get("via"):
+		where["found_by"] = job["via"]  # how the worker found a Codex pane
+	return where
 
 
 def work():
 	job = json.load(sys.stdin)
 	task, error = ask_model(job["prompt"])
-	where = {"terminal": job["terminal"], "tab": job["tab"], "harness": job["harness"]}
+	where = job_where(job)
 	if error:
 		log("model failed", error=error, **where)
 		return
@@ -486,22 +899,47 @@ def work():
 			pass
 		log("no task", **where)
 		return
-	if not job["terminal"]:
-		info = find_codex_pane(job["prompt"], job.get("cwd"), job.get("since") or time.time())
-		if not info:
+	if not job.get("backend"):
+		found = find_codex_pane(job["prompt"], job.get("cwd"), job.get("since") or time.time(), job.get("harness", "codex"))
+		if not found:
 			log("pane not found", task=task, **where)
 			return
-		job["terminal"] = where["terminal"] = info["address"]
-		job["tab"] = where["tab"] = info["labels"]["herdr.tab"]
-		job["cwd"] = job.get("cwd") or (info.get("foreground") or {}).get("cwd")
-	set_label(job["terminal"], task)
+		job.update({k: v for k, v in found.items() if k != "cwd"})
+		job["cwd"] = job.get("cwd") or found.get("cwd")
+		where = job_where(job)
 	prefix = checkout(job.get("cwd"))
 	wanted = tab_name(task, prefix)
+	if job["backend"] == "rex":
+		try:
+			pane, pane_outcome, outcome = rex_name(job["block"], task, wanted, prefix)
+		except (RexError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+			pane, pane_outcome, outcome = None, f"failed: {error}", f"failed: {error}"
+		where["window"] = (pane or {}).get("window")
+		log("named", task=task, tab_name=wanted, pane=pane_outcome, outcome=outcome, **where)
+		return
+	set_label(job["terminal"], task)
 	try:
 		outcome = rename_tab(job["tab"], wanted, prefix)
 	except (DocError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
 		outcome = f"failed: {error}"
 	log("named", task=task, tab_name=wanted, outcome=outcome, **where)
+
+
+def rex_preview(block, task, wanted, prefix):
+	"""What naming this Rex pane and tab would do, without doing it."""
+	try:
+		pane = rex_pane(block)
+	except RexError as error:
+		return {"error": str(error)}
+	if not pane:
+		return {"error": f"block {block} not found"}
+	panes, tabs = load_state("rex-panes.json"), load_state("rex-tabs.json")
+	label, pane_why = pane_choice(pane["label"], block, pane["flavor"], panes.get(block), task)
+	tab_label, tab_why = tab_choice(pane["window_label"], pane["window"], prefix,
+		tabs.get(pane["window"]), wanted)
+	return {"block": block, "pane_label": pane["label"], "pane": "would rename" if label else pane_why,
+		"window": pane["window"], "tab_label": pane["window_label"],
+		"tab": "would rename" if tab_label else tab_why}
 
 
 def try_name(args):
@@ -514,30 +952,37 @@ def try_name(args):
 		print(f"herdr-app-autoname: {error}", file=sys.stderr)
 		return 1
 	prefix = checkout(cwd)
-	print(json.dumps({"task": task, "checkout": prefix, "tab": tab_name(task, prefix) if task else None}))
+	out = {"task": task, "checkout": prefix, "tab": tab_name(task, prefix) if task else None}
+	if task and os.environ.get("REX_BLOCK"):
+		out["rex"] = rex_preview(os.environ["REX_BLOCK"], task, out["tab"], prefix)
+	print(json.dumps(out))
 	return 0
 
 
 def hook_targets():
-	"""(settings file, hooks dict getter, command, extra group fields) per harness."""
+	"""(settings file, command, extra group fields, events) per harness."""
 	me = str(Path.home() / ".local/bin/herdr-app-autoname")
 	return [
-		(Path.home() / ".claude/settings.json", '"$HOME/.local/bin/herdr-app-autoname" hook claude', {}),
+		# SessionEnd gives a Rex pane its label back when Claude quits.
+		(Path.home() / ".claude/settings.json", '"$HOME/.local/bin/herdr-app-autoname" hook claude', {},
+			("SessionStart", "UserPromptSubmit", "SessionEnd")),
 		# Codex runs hooks from its app-server daemon: give it the absolute path.
-		(Path.home() / ".codex/hooks.json", f"{me} hook codex", {"matcher": ""}),
+		# The daemon can't tell which pane a chat ended in, so no SessionEnd.
+		(Path.home() / ".codex/hooks.json", f"{me} hook codex", {"matcher": ""},
+			("SessionStart", "UserPromptSubmit")),
 	]
 
 
 def edit_hooks(install):
 	stamp = time.strftime("%Y%m%d-%H%M%S")
-	for path, command, extra in hook_targets():
+	for path, command, extra, events in hook_targets():
 		if not path.parent.is_dir():
 			print(f"skip {path}: {path.parent} does not exist")
 			continue
 		settings = json.loads(path.read_text()) if path.exists() else {}
 		hooks = settings.setdefault("hooks", {})
 		changed = False
-		for event in ("SessionStart", "UserPromptSubmit"):
+		for event in events:
 			groups = hooks.setdefault(event, [])
 			ours = [g for g in groups if any(h.get("command") == command for h in g.get("hooks", []))]
 			if install and not ours:
@@ -562,7 +1007,35 @@ def edit_hooks(install):
 	return 0
 
 
+def rex_status(block):
+	"""One line on this Rex pane's and tab's names and who set them."""
+	try:
+		pane = rex_pane(block)
+	except RexError as error:
+		return f"rex: {error}"
+	if not pane:
+		return f"rex: block {block} not found"
+	entry = load_state("rex-panes.json").get(block) or {}
+	owned_tab = load_state("rex-tabs.json").get(pane["window"])
+	if entry.get("name") == pane["label"]:
+		who = f"set by autoname, was {entry.get('before')!r}"
+	elif default_block_label(pane["label"], block, pane["flavor"]):
+		who = "default"
+	else:
+		who = "named by hand"
+	if owned_tab == pane["window_label"]:
+		tab_who = "set by autoname"
+	elif rex_placeholder(pane["window_label"], checkout(os.getcwd()), pane["window"]):
+		tab_who = "placeholder"
+	else:
+		tab_who = "named by hand"
+	return (f"rex pane {short_id(block)}: {pane['label']!r} ({who}); "
+		f"tab {short_id(pane['window'])}: {pane['window_label']!r} ({tab_who})")
+
+
 def status():
+	if os.environ.get("REX_BLOCK"):
+		print(rex_status(os.environ["REX_BLOCK"]))
 	path = STATE / "log.jsonl"
 	if not path.exists():
 		print("nothing logged yet")
@@ -574,7 +1047,7 @@ def status():
 
 def main():
 	args = sys.argv[1:]
-	if args[:1] == ["hook"] and len(args) == 2 and args[1] in ("claude", "codex", "pi"):
+	if args[:1] == ["hook"] and len(args) == 2 and args[1] in ("claude", "codex", "pi", "agy"):
 		try:
 			hook(args[1])
 		except Exception as error:  # a cosmetic hook must never block a prompt

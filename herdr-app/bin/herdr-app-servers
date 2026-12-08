@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """herdr-app-servers: the local dev servers behind Herdr's Servers panel.
 
-  herdr-app-servers status [--json] [--deep] [TARGET...]
+  herdr-app-servers status [--json] [--deep | --cached] [TARGET...]
   herdr-app-servers start|stop|restart TARGET... [--json] [--wait]
   herdr-app-servers check            validate the server list
   herdr-app-servers log TARGET [--follow]
@@ -22,7 +22,9 @@ status asks the ports, not the process table: one lsof for every listener,
 then the health path (Rails' /up, or any path the list gives) on the ports
 that are listening. With --json, a health answer stands for that listening
 pid for two minutes, so the panel's 3-second poll costs one lsof; --deep, and
-plain `status`, ask again. A server's state:
+plain `status`, ask again. --cached keeps any earlier answer for the same pid,
+however old, so a list that opens on demand (Rex's palette) never waits on a
+slow /up; it asks only a pid it has no answer for. A server's state:
 
   up       its health path answers 200 (no health path: its port is listening)
   error    it answers anything else; the reason is the heading of Rails'
@@ -567,8 +569,9 @@ def ask_health(port, path):
         return "boot", None, None
 
 
-def health_for(servers, snap, deep):
-    """{key: answer} for each listed server whose health port listens from its folder."""
+def health_for(servers, snap, deep, cached=False):
+    """{key: answer} for each listed server whose health port listens from its folder.
+    cached: an earlier answer for the same pid stands, however old."""
     path = STATE / "health.json"
     cache = read_json(path, {}) or {}
     now, found, todo = time.time(), {}, []
@@ -582,7 +585,7 @@ def health_for(servers, snap, deep):
         pid = mine[0]["pid"]
         c = cache.get(s.key)
         ttl = BUSY_TTL if c and c.get("state") == "busy" else HEALTH_TTL
-        if not deep and c and c.get("pid") == pid and now - c.get("at", 0) < ttl:
+        if not deep and c and c.get("pid") == pid and (cached or now - c.get("at", 0) < ttl):
             found[s.key] = c
         else:
             todo.append((s, pid))
@@ -880,10 +883,10 @@ def server_status(s, snap, health):
     }
 
 
-def status(cfg, servers=None, deep=False):
+def status(cfg, servers=None, deep=False, cached=False):
     servers = cfg.servers if servers is None else servers
     snap = Snapshot(cfg)
-    health = health_for(servers, snap, deep)
+    health = health_for(servers, snap, deep, cached)
     wanted = {s.key for s in servers}
     groups = []
     for g in cfg.groups:
@@ -917,11 +920,11 @@ def ago(epoch):
     return f"{s // 86400}d"
 
 
-def status_cmd(names, as_json, deep):
+def status_cmd(names, as_json, deep, cached=False):
     cfg = Config()
     servers = [s for s, _ in resolve(cfg, names)] if names else None
     # A person typing `status` wants it fresh; the panel's cheap poll is --json.
-    data = status(cfg, servers, deep or not as_json)
+    data = status(cfg, servers, deep or not (as_json or cached), cached and not deep)
     if as_json:
         print(json.dumps(data))
         return 0
@@ -1578,7 +1581,7 @@ def main(argv):
     as_json = "--json" in flags
     try:
         if cmd == "status":
-            return status_cmd(names, as_json, "--deep" in flags)
+            return status_cmd(names, as_json, "--deep" in flags, "--cached" in flags)
         if cmd in ("start", "stop", "restart"):
             return act(cmd, names, as_json, "--wait" in flags)
         if cmd == "check":

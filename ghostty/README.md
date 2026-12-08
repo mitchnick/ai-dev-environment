@@ -5,8 +5,9 @@
 - `helpers/ghostty-quad` — four-pane layout (`4x4`)
 - `helpers/ghostty-dual` — two-pane layout (`2x2`)
 
-Run from a Herdr app terminal, both helpers open a new Herdr tab split the same way, through
-[`herdr-app-grid`](../herdr-app/README.md). Elsewhere `herdr-app-grid` exits 3 and they open a Ghostty window.
+Run from a Rex terminal, both helpers open a new Rex tab split the same way, through
+[`rex-grid`](../rex/README.md). From a Herdr app terminal they do the same through
+[`herdr-app-grid`](../herdr-app/README.md). Elsewhere both exit 3, and the helpers open a Ghostty window.
 
 Daily work happens in the Herdr desktop app, which binds its own keys ([`../herdr-app/`](../herdr-app/README.md)).
 In Ghostty, the legacy Herdr TUI owns tab, split, and navigation chords; Ghostty keeps clipboard, font-size, app, fullscreen, and inspector bindings.

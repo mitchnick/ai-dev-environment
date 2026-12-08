@@ -10,6 +10,8 @@ SOCKET=${HERDR_SOCKET_PATH:-$HOME/.config/herdr/herdr.sock}
 CLAUDE_CACHE=${CLAUDE_USAGE_CACHE:-$HOME/.claude/usage-cache.json}
 PI_AGENT_DIR=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
 OPENAI_CACHE=${OPENAI_USAGE_CACHE:-$PI_AGENT_DIR/openai-usage-cache.json}
+AGY_CACHE=${AGY_USAGE_CACHE:-$HOME/.gemini/antigravity-cli/usage-cache.json}
+AGY_BIN=${AGY_BIN:-$HOME/.local/bin/agy}
 FETCH_TTL=${USAGE_TTL:-90}
 SCOPED_MODEL=${SCOPED_MODEL:-fable}
 SOURCE=claude-usage
@@ -170,6 +172,19 @@ if [ "$(cache_age "$OPENAI_CACHE")" -ge "$FETCH_TTL" ] && ! read_codex_usage; th
         printf '%s' "$body" > "$OPENAI_CACHE.tmp.$$" && mv "$OPENAI_CACHE.tmp.$$" "$OPENAI_CACHE"
       fi
     fi
+  fi
+fi
+
+# Antigravity CLI quota (`agy usage --json`). Writes a timestamped cache for
+# rex-usage so the Usage palette shows Gemini & 3P buckets alongside Claude/OpenAI.
+if [ "$(cache_age "$AGY_CACHE")" -ge "$FETCH_TTL" ] && [ -x "$AGY_BIN" ]; then
+  mkdir -p "$(dirname "$AGY_CACHE")"
+  agy_body=$("$AGY_BIN" usage --json 2>/dev/null || true)
+  if printf '%s' "$agy_body" | jq -e '.status == "SUCCESS" and (.command.data.groups | type == "array")' >/dev/null 2>&1; then
+    fetched_iso=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    printf '%s' "$agy_body" \
+      | jq --arg fetched "$fetched_iso" '. + {fetched_at: $fetched}' \
+      > "$AGY_CACHE.tmp.$$" && mv "$AGY_CACHE.tmp.$$" "$AGY_CACHE"
   fi
 fi
 
