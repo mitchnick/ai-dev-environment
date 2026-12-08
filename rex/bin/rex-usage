@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""rex-usage: Claude, OpenAI, and Antigravity subscription usage, as Herdr's sidebar showed it.
+
+  rex-usage                  print the table once
+  rex-usage --watch [SECS]   redraw it every SECS seconds (30), for a floating pane
+  rex-usage --json           the rows, for the Rex palette's `usage` action
+  --home DIR, --now EPOCH    read another home's files, as of another time (tests)
+
+It only reads the files herdr-usage (pi/helpers, a LaunchAgent every two
+minutes) keeps, so it never touches a credential:
+
+  ~/.claude/usage-accounts/<email>.json       the last reading per Claude subscription
+  ~/.claude/usage-accounts/.active            the account signed in on this machine
+  ~/.claude/usage-accounts/.config.json       private: short names, in the order shown
+  ~/.pi/agent/openai-usage-cache.json         the last OpenAI reading
+  ~/.gemini/antigravity-cli/usage-cache.json  the last Antigravity reading
+
+The rules are the Herdr usage mod's (herdr-app/home/mods/usage/main.js). The
+subscription signed in here shows its 5h, 7d and Fable windows; every other
+one, and OpenAI, its 7d window and when it resets. 50% or more is marked !
+(yellow), 80% or more !! (red). A reading over ten minutes old is stale. Past a
+window's reset it shows 0%: a weekly window's next reset is the old one plus
+as many weeks as have gone by; a 5h window starts with the next use.
+
+Account names never belong in this file: they come from .config.json, or
+from the email (its domain, or the part before @ at a public mail provider).
+"""
+
+import datetime
+import json
+import math
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+SCOPED_MODEL = re.compile(r"^fable", re.I)
+FRESH = 10 * 60
+WEEK = 7 * 24 * 3600
+PUBLIC_MAIL = re.compile(r"^(gmail|icloud|outlook|hotmail|me)\.")
+YELLOW, RED = 50, 80
+
+
+def read_text(path):
+	try:
+		return Path(path).read_text()
+	except OSError:
+		return None
+
+
+def read_json(path):
+	text = read_text(path)
+	try:
+		return json.loads(text) if text else None
+	except ValueError:
+		return None
+
+
+ISO = re.compile(
+	r"^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d)(?:\.(\d+))?)?\s*(Z|[+-]\d\d:?\d\d)?$", re.I)
+
+
+def epoch(stamp):
+	"""Seconds since the epoch for an ISO 8601 stamp, as Date.parse reads it."""
+	m = ISO.match(str(stamp or "").strip())
+	if not m:
+		return None
+	y, mo, d, h, mi, s, frac, tz = m.groups()
+	parts = [int(y), int(mo), int(d), int(h), int(mi), int(s or 0)]
+	try:
+		if tz is None:
+			base = time.mktime(datetime.datetime(*parts).timetuple())
+		else:
+			off = 0
+			if tz.upper() != "Z":
+				sign = -1 if tz[0] == "-" else 1
+				digits = tz[1:].replace(":", "")
+				off = sign * (int(digits[:2]) * 3600 + int(digits[2:]) * 60)
+			base = datetime.datetime(*parts, tzinfo=datetime.timezone.utc).timestamp() - off
+	except (ValueError, OverflowError):
+		return None
+	return base + (float("0." + frac) if frac else 0)
+
+
+def number(x):
+	try:
+		n = float(x)
+	except (TypeError, ValueError):
+		return None
+	return n if math.isfinite(n) else None
+
+
+def win(pct, reset):
+	pct = number(pct)
+	return None if pct is None else {"pct": pct, "reset": reset}
+
+
+def name_of(email, names):
+	if names.get(email):
+		return names[email]
+	user, _, domain = email.partition("@")
+	return user if PUBLIC_MAIL.match(domain) else domain.split(".")[0]
+
+
+def claude_row(email, data, active, names):
+	data = data if isinstance(data, dict) else {}
+	limits = [l for l in data.get("limits") or [] if isinstance(l, dict)]
+
+	def limit(kind, ok=lambda l: True):
+		return next((l for l in limits if l.get("kind") == kind and ok(l)), None)
+
+	def scoped(l):
+		model = ((l.get("scope") or {}).get("model") or {}).get("display_name") or ""
+		return bool(SCOPED_MODEL.search(model))
+
+	session, weekly, fable = limit("session"), limit("weekly_all"), limit("weekly_scoped", scoped)
+	five_hour, seven_day = data.get("five_hour"), data.get("seven_day")
+	account = data.get("account") or {}
+	return {
+		"key": email, "provider": "Claude", "email": email, "name": name_of(email, names),
+		"active": active, "host": account.get("host"), "fetched": epoch(account.get("fetched_at")),
+		"five": win(five_hour.get("utilization"), epoch(five_hour.get("resets_at"))) if isinstance(five_hour, dict)
+		else session and win(session.get("percent"), epoch(session.get("resets_at"))),
+		"week": win(seven_day.get("utilization"), epoch(seven_day.get("resets_at"))) if isinstance(seven_day, dict)
+		else weekly and win(weekly.get("percent"), epoch(weekly.get("resets_at"))),
+		"fable": fable and win(fable.get("percent"), epoch(fable.get("resets_at"))),
+	}
+
+
+def openai_row(data):
+	"""OpenAI's windows go by length: a short one is 5h, a long one 7d. The cache
+	has no timestamp, but reset_at less reset_after_seconds is when it was read."""
+	rl = (data or {}).get("rate_limit") if isinstance(data, dict) else None
+	if not isinstance(rl, dict):
+		return None
+	row = {"key": "openai", "provider": "OpenAI", "email": None, "name": None, "active": False,
+		"host": None, "fetched": None, "five": None, "week": None, "fable": None}
+	for w in (rl.get("primary_window"), rl.get("secondary_window")):
+		if not isinstance(w, dict):
+			continue
+		reset = number(w.get("reset_at"))
+		slot = "five" if (number(w.get("limit_window_seconds")) or 0) <= 6 * 3600 else "week"
+		if row[slot] is None:
+			row[slot] = win(w.get("used_percent"), reset)
+		after = number(w.get("reset_after_seconds"))
+		if reset and after is not None and row["fetched"] is None:
+			row["fetched"] = reset - after
+	return row
+
+
+def antigravity_row(data):
+	"""Antigravity (`agy usage --json`) reports remaining_fraction per bucket."""
+	groups = (((data or {}).get("command") or {}).get("data") or {}).get("groups") if isinstance(data, dict) else None
+	if not isinstance(groups, list):
+		return None
+	buckets = {}
+	for group in groups:
+		if not isinstance(group, dict):
+			continue
+		for b in group.get("buckets") or []:
+			if isinstance(b, dict) and b.get("id"):
+				buckets[b["id"]] = b
+
+	def from_bucket(bid):
+		b = buckets.get(bid)
+		if not isinstance(b, dict):
+			return None
+		rem = number(b.get("remaining_fraction"))
+		if rem is None:
+			return None
+		used = max(0.0, min(100.0, (1.0 - rem) * 100.0))
+		ts = epoch(b.get("reset_time"))
+		if ts is not None and ts <= 0:
+			ts = None
+		return win(used, ts)
+
+	five = from_bucket("gemini-5h")
+	week = from_bucket("gemini-weekly")
+	third_party = from_bucket("3p-weekly")
+	if five is None and week is None:
+		return None
+	return {
+		"key": "antigravity", "provider": "Antigravity", "email": None, "name": "Gemini",
+		"active": False, "host": None, "fetched": epoch(data.get("fetched_at")),
+		"five": five, "week": week, "fable": None, "third_party": third_party,
+	}
+
+
+def load(home):
+	"""The signed-in Claude subscription first, the other Claude ones, Antigravity, then OpenAI."""
+	folder = Path(home) / ".claude" / "usage-accounts"
+	try:
+		files = [p.name for p in folder.iterdir()]
+	except OSError:
+		files = []
+	active = (read_text(folder / ".active") or "").strip() or None
+	names = (read_json(folder / ".config.json") or {}).get("names") or {}
+	if not isinstance(names, dict):
+		names = {}
+	known = list(names)
+	emails = set(known) | {f[:-5] for f in files if f.endswith(".json") and not f.startswith(".")}
+
+	def rank(email):
+		return -1 if email == active else known.index(email) if email in known else 99
+
+	order = sorted(emails, key=lambda e: (rank(e), e.casefold()))
+	rows = [claude_row(e, read_json(folder / f"{e}.json"), e == active, names) for e in order]
+	agy = antigravity_row(read_json(Path(home) / ".gemini" / "antigravity-cli" / "usage-cache.json"))
+	if agy:
+		rows.append(agy)
+	openai = openai_row(read_json(Path(home) / ".pi" / "agent" / "openai-usage-cache.json"))
+	if openai:
+		rows.append(openai)
+	return rows
+
+
+# --- what a reading shows now ---------------------------------------------------
+
+
+def shown(w, kind, now):
+	"""A window as it stands now: past its reset, 0%, with the next reset when known."""
+	if not w:
+		return None
+	if w["reset"] is None or w["reset"] > now:
+		return {"pct": math.floor(w["pct"] + 0.5), "reset": w["reset"], "rolled": False}
+	nxt = None
+	if kind == "week":
+		nxt = w["reset"]
+		while nxt <= now:
+			nxt += WEEK
+	return {"pct": 0, "reset": nxt, "rolled": True}
+
+
+def clock(ts):
+	t = time.localtime(ts)
+	return f"{t.tm_hour % 12 or 12}:{t.tm_min:02d}{'am' if t.tm_hour < 12 else 'pm'}"
+
+
+def day(ts):
+	return time.strftime("%a %m/%d", time.localtime(ts))
+
+
+def age(seconds):
+	m = int(seconds // 60)
+	if m < 60:
+		return f"{max(m, 1)}m"
+	h = m // 60
+	return f"{h}h" if h < 24 else f"{h // 24}d"
+
+
+def level(s, stale):
+	"""red, yellow, green, or dim. A stale reading is a floor: until its reset a
+	window only goes up, so 50% or more still holds; under that it could be
+	anything, and a window that rolled over since is a guess."""
+	if not s:
+		return "dim"
+	if stale and (s["rolled"] or s["pct"] < YELLOW):
+		return "dim"
+	return "red" if s["pct"] >= RED else "yellow" if s["pct"] >= YELLOW else "green"
+
+
+def mark(s):
+	"""The color as text, for places that have none: ! at 50%, !! at 80%."""
+	if not s:
+		return ""
+	return "!!" if s["pct"] >= RED else "!" if s["pct"] >= YELLOW else ""
+
+
+def reset_text(s, kind):
+	if not s or not s["reset"]:
+		return ""
+	return clock(s["reset"]) if kind == "five" else day(s["reset"])
+
+
+def windows_of(r):
+	"""(label, window, kind): the signed-in Claude's three, Antigravity's 5h+7d, else 7d (or 5h)."""
+	if r["active"]:
+		return [("5h", r["five"], "five"), ("7d", r["week"], "week"), ("fable", r["fable"], "week")]
+	if r["provider"] == "Antigravity":
+		out = []
+		if r["five"] is not None:
+			out.append(("5h", r["five"], "five"))
+		if r["week"] is not None:
+			out.append(("7d", r["week"], "week"))
+		tp = r.get("third_party")
+		if tp is not None and tp["pct"] > 0:
+			out.append(("3p", tp, "week"))
+		return out
+	kind = "week" if r["week"] or not r["five"] else "five"
+	return [("7d" if kind == "week" else "5h", r["week"] if kind == "week" else r["five"], kind)]
+
+
+def view(r, now):
+	"""One row, with everything the palette and the table show."""
+	stale = not r["fetched"] or now - r["fetched"] > FRESH
+	wins, week_reset = [], None
+	for label, w, kind in windows_of(r):
+		s = shown(w, kind, now)
+		reset = reset_text(s, kind)
+		if label == "7d":
+			week_reset = reset
+		wins.append({
+			"label": label, "pct": s["pct"] if s else None, "level": level(s, stale), "mark": mark(s),
+			"reset": reset, "reset_at": s["reset"] if s else None, "rolled": bool(s and s["rolled"]),
+			"full_reset": f"{day(s['reset'])} {clock(s['reset'])}" if s and s["reset"] and kind == "week" else reset,
+		})
+	# Fable's week is usually the 7d one: its reset shows only when it differs.
+	for w in wins:
+		if w["label"] == "fable" and w["reset"] == week_reset:
+			w["reset"] = ""
+	read = age(now - r["fetched"]) if r["fetched"] else None
+	where = "signed in here" if r["active"] else f"signed in on {r['host']}" if r.get("host") else None
+	title = r["provider"] + (f" · {r['name']}" if r["name"] else "") + (" (here)" if r["active"] else "")
+	pct = lambda w: "—" if w["pct"] is None else f"{w['pct']}%{w['mark']}"
+	detail = "  ".join(f"{w['label']} {pct(w)}" for w in wins)
+	notes = []
+	multi = r["active"] or len(wins) > 1
+	for w in wins:
+		if w["rolled"]:
+			notes.append(f"{w['label']} reset since it was read" if multi else "reset since it was read")
+		elif w["full_reset"] and (w["label"] != "fable" or w["reset"]):
+			notes.append(f"{w['label']} resets {w['full_reset']}" if multi else f"resets {w['full_reset']}")
+	notes.append((f"read {read} ago" + (", stale" if stale else "")) if read else "no reading yet")
+	if where and not r["active"]:
+		notes.append(where)
+	return {
+		"key": r["key"], "provider": r["provider"], "name": r["name"], "active": r["active"],
+		"stale": stale, "read_age": read, "where": where, "windows": wins,
+		"title": title, "detail": detail, "subtitle": " · ".join(notes),
+	}
+
+
+def rows(home, now):
+	return [view(r, now) for r in load(home)]
+
+
+# --- the table ----------------------------------------------------------------------
+
+COLORS = {"red": "31", "yellow": "33", "green": "32", "dim": "2"}
+
+
+def table(rs, color):
+	paint = (lambda text, c: f"\x1b[{COLORS[c]}m{text}\x1b[0m" if c in COLORS and text.strip() else text) \
+		if color else (lambda text, c: text)
+	if not rs:
+		return "No usage readings yet. ~/.local/bin/herdr-usage writes them."
+	width = max(len(r["provider"] + (" " + r["name"] if r["name"] else "") + (" *" if r["active"] else "")) for r in rs)
+	out = []
+	for r in rs:
+		left = r["provider"] + (" " + r["name"] if r["name"] else "") + (" *" if r["active"] else "")
+		ago = (f"{r['read_age']} ago" + (", stale" if r["stale"] else "")) if r["read_age"] else "no reading yet"
+		for i, w in enumerate(r["windows"]):
+			pct = "—" if w["pct"] is None else f"{w['pct']}%"
+			when = "reset since read" if w["rolled"] else w["reset"]
+			name = left if i == 0 else ""
+			line = (f"{paint(name.ljust(width), 'dim' if r['stale'] else '')}  {w['label']:<6}"
+				f"{paint(pct.rjust(5), w['level'])} {paint(w['mark'].ljust(2), w['level'])}  {when:<10}")
+			if i == 0:
+				line += f"  {paint(ago, 'dim')}"
+			out.append(line.rstrip())
+	return "\n".join(out)
+
+
+def main(argv):
+	args = list(argv)
+	if "-h" in args or "--help" in args:
+		print(__doc__.strip())
+		return 0
+	home, now, every = str(Path.home()), None, None
+
+	def value(flag):
+		i = args.index(flag)
+		args.pop(i)
+		if i < len(args) and not args[i].startswith("--"):
+			return args.pop(i)
+		return None
+
+	try:
+		if "--home" in args:
+			home = value("--home") or home
+		if "--now" in args:
+			now = float(value("--now"))
+		if "--watch" in args:
+			every = float(value("--watch") or 30)
+	except (TypeError, ValueError):
+		print("rex-usage: --now and --watch take a number", file=sys.stderr)
+		return 2
+	unknown = [a for a in args if a != "--json"]
+	if unknown:
+		print(f"rex-usage: unknown argument {unknown[0]}; see --help", file=sys.stderr)
+		return 2
+	if "--json" in args:
+		t = now or time.time()
+		print(json.dumps({"now": t, "rows": rows(home, t)}))
+		return 0
+	color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+	if every is None:
+		print(table(rows(home, now or time.time()), color))
+		return 0
+	try:
+		while True:
+			t = time.time()
+			stamp = time.strftime("%H:%M:%S", time.localtime(t))
+			body = table(rows(home, t), color)
+			foot = f"updated {stamp}, every {every:g}s. * signed in here, ! 50%+, !! 80%+"
+			sys.stdout.write("\x1b[H\x1b[2J" + body + "\n\n" + (f"\x1b[2m{foot}\x1b[0m" if color else foot) + "\n")
+			sys.stdout.flush()
+			time.sleep(max(1.0, every))
+	except KeyboardInterrupt:
+		return 0
+
+
+if __name__ == "__main__":
+	sys.exit(main(sys.argv[1:]))

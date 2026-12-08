@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""rex-cycle-effort: route Cmd+Shift+E in Rex to the agent in one terminal block.
+
+The `effort_cycle` action in ~/.config/rex/modules/agents.lua runs this detached,
+with the block that was focused at the keypress and its session. It ports
+herdr-app-cycle-effort, which used Herdr's `hc` CLI.
+
+  claude  ~/.local/bin/claude-cycle-effort-rex drives Claude Code's model picker
+  agy     ~/.local/bin/agy-cycle-effort-rex drives Antigravity's /effort gauge
+  codex   alt+shift+e for an unchanged managed shortcuts build, else upstream alt+.
+  pi      alt+shift+e
+  other   nothing is sent
+
+Rex runs actions with PATH=/usr/bin:/bin:/usr/sbin:/sbin, so this stays on the
+system Python 3.9 and finds rex itself: $REX_BIN, $REX_BIN_DIR/rex, PATH, then
+the server's Versions/Current bundle.
+
+Usage: rex-cycle-effort --block block:<uuid> [--session session:<uuid>] [--dry-run]
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+CODEX_CAPABILITIES_PATH = Path.home() / ".local/share/codex-shortcuts/capabilities.json"
+REX_BUNDLE_BIN = (Path.home() / "Library/Application Support/com.superlogical.rex/RexServer"
+	/ "Versions/Current/Rex Server.app/Contents/MacOS/rex")
+CLAUDE_STEPPER = Path.home() / ".local/bin/claude-cycle-effort-rex"
+AGY_STEPPER = Path.home() / ".local/bin/agy-cycle-effort-rex"
+AGENTS = ("claude", "codex", "pi", "agy")
+# An agent run by an interpreter shows up as its script, e.g. node .../codex.js.
+SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs", ".ts")
+
+
+def rex_bin():
+	if os.environ.get("REX_BIN"):
+		return os.environ["REX_BIN"]
+	directory = os.environ.get("REX_BIN_DIR")
+	if directory and os.access(os.path.join(directory, "rex"), os.X_OK):
+		return os.path.join(directory, "rex")
+	return shutil.which("rex") or str(REX_BUNDLE_BIN)
+
+
+def scope(session):
+	# A full block ID only resolves inside its own session, so name the session.
+	return ["-s", session] if session else []
+
+
+def block_process(block, session, rex, run=subprocess.run):
+	result = run([rex, "block", "call", *scope(session), "-b", block, "process"],
+		check=True, capture_output=True, text=True, timeout=5)
+	return json.loads(result.stdout)
+
+
+def agent_kind(info):
+	"""The agent in the block's foreground. Rex never returns argv past argv0, so
+	this reads the names it does give: script (for interpreters), argv0, name."""
+	foreground = info.get("foreground") or {}
+	for key in ("script", "argv0", "name", "invoked_path"):
+		value = foreground.get(key)
+		if not value:
+			continue
+		name = Path(value).name.lstrip("-")
+		if name in AGENTS:
+			return name
+		stem, suffix = os.path.splitext(name)
+		if suffix in SCRIPT_SUFFIXES and stem in AGENTS:
+			return stem
+	return None
+
+
+def codex_executables(info, run):
+	"""Paths the foreground Codex may have been started through, most direct first."""
+	foreground = info.get("foreground") or {}
+	for key in ("invoked_path", "path"):
+		if foreground.get(key):
+			yield foreground[key]
+	pid = int(foreground.get("pid") or 0)
+	if pid > 0:
+		result = run(["/bin/ps", "-p", str(pid), "-o", "comm="],
+			check=True, capture_output=True, text=True, timeout=5)
+		yield result.stdout.strip()
+
+
+def codex_effort_key(info, run=subprocess.run, capabilities_path=None):
+	"""Only send the custom key to an identified, unchanged managed executable."""
+	path = capabilities_path or CODEX_CAPABILITIES_PATH
+	try:
+		capabilities = json.loads(path.read_text())
+		if not isinstance(capabilities, dict):
+			return "alt+."
+		for executable in codex_executables(info, run):
+			record = capabilities.get(executable)
+			if not record:
+				continue
+			stat = Path(executable).stat()
+			# Older records lead with st_dev, which macOS renumbers at boot; compare the rest.
+			if record["fingerprint"][-3:] == [stat.st_ino, stat.st_size, stat.st_mtime_ns]:
+				return "alt+shift+e"
+	except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+		pass
+	# Stock, old sessions, missing manifest, and failed detection all use the
+	# upstream increase shortcut. It stops at the upper bound; it cannot wrap.
+	return "alt+."
+
+
+def route(block, session, info, rex, run=subprocess.run):
+	"""The agent in the block, and the command that advances its effort (None for no agent)."""
+	kind = agent_kind(info)
+	if kind == "claude":
+		command = [str(CLAUDE_STEPPER), "--block", block]
+		if session:
+			command += ["--session", session]
+	elif kind == "agy":
+		command = [str(AGY_STEPPER), "--block", block]
+		if session:
+			command += ["--session", session]
+	elif kind == "codex":
+		command = [rex, "send-key", *scope(session), "-b", block, codex_effort_key(info, run)]
+	elif kind == "pi":
+		command = [rex, "send-key", *scope(session), "-b", block, "alt+shift+e"]
+	else:
+		command = None
+	return kind, command
+
+
+def cycle(block, session=None, dry_run=False, rex=None, run=subprocess.run):
+	if not block.startswith("block:"):
+		# Labels and ID suffixes can resolve to another block between calls.
+		raise ValueError(f"pass a full block ID, not {block!r}")
+	rex = rex or rex_bin()
+	info = block_process(block, session, rex, run)
+	kind, command = route(block, session, info, rex, run)
+	if command is None or dry_run:
+		return kind, command
+	# The Claude adapter owns its bounded waits and cleanup. Killing it here
+	# could leave its temporary picker or zoom in place.
+	result = run(command, check=False, env=dict(os.environ, REX_BIN=rex))
+	if result.returncode not in ((0, 2) if kind in ("claude", "agy") else (0,)):
+		raise subprocess.CalledProcessError(result.returncode, command)
+	return kind, command
+
+
+def main():
+	parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+	parser.add_argument("--block", required=True, help="full block ID, block:<uuid>")
+	parser.add_argument("--session", help="the session that holds it, session:<uuid>")
+	parser.add_argument("--dry-run", action="store_true", help="print the agent and command; send nothing")
+	args = parser.parse_args()
+	if not args.block.startswith("block:"):
+		parser.error(f"--block takes a full block ID, not {args.block!r}")
+	kind, command = cycle(args.block, args.session, args.dry_run)
+	if args.dry_run:
+		print(json.dumps({"block_id": args.block, "kind": kind, "command": command}))
+
+
+if __name__ == "__main__":
+	main()

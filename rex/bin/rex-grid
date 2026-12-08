@@ -1,0 +1,40 @@
+#!/bin/bash
+# rex-grid quad|dual [dir]: a new Rex tab in the calling terminal's session,
+# split 2x2 (quad) or side by side (dual), every pane a shell starting in dir
+# (default: $PWD). The top-left pane has focus.
+# The Rex branch of ghostty-quad / ghostty-dual (the 4x4 and 2x2 aliases).
+# Exits 3 when not run from a Rex terminal, so callers can fall back.
+set -euo pipefail
+
+mode="${1:-}"
+dir="${2:-$PWD}"
+case "$mode" in quad|dual) ;; *) echo "usage: rex-grid quad|dual [dir]" >&2; exit 2 ;; esac
+
+[ -n "${REX_BLOCK:-}" ] || exit 3
+rex="${REX_BIN:-$(command -v rex || true)}"
+[ -n "$rex" ] || rex="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+[ -x "$rex" ] || exit 3
+# A REX_BLOCK inherited from a Rex terminal that no longer exists isn't Rex.
+"$rex" block inspect "$REX_BLOCK" --json >/dev/null 2>&1 || exit 3
+dir="$(cd "$dir" && pwd)"
+
+# One call builds the whole tab, in the session that holds $REX_BLOCK. The
+# script reads the mode and directory from the environment, so no quoting.
+REX_GRID_MODE="$mode" REX_GRID_DIR="$dir" "$rex" do -e '
+local dir = os.getenv("REX_GRID_DIR")
+local function shell()
+	return rex.layout.block{ flavor = "com.superlogical.terminal.shell", options = { cwd = dir } }
+end
+local layout
+if os.getenv("REX_GRID_MODE") == "quad" then
+	layout = rex.layout.horizontal(0.5,
+		rex.layout.vertical(0.5, shell(), shell()),
+		rex.layout.vertical(0.5, shell(), shell()))
+else
+	layout = rex.layout.horizontal(0.5, shell(), shell())
+end
+local made, err = rex.session.new_window{ layout = layout }
+if made == nil then
+	error(err, 0)
+end
+' >/dev/null

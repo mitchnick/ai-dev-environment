@@ -1,6 +1,6 @@
 # Personal global instructions
 
-This file is the canonical global instruction source for both Claude Code and Pi. Pi loads it through `~/.pi/agent/AGENTS.md`.
+This file is the canonical global instruction source for Claude Code, Codex (`~/.codex/AGENTS.md`), Pi (`~/.pi/agent/AGENTS.md`), and Antigravity (`~/.gemini/AGENTS.md`).
 
 ## Cross-harness skill authoring
 
@@ -9,6 +9,7 @@ Write shared skills and instructions using interfaces supported by both harnesse
 - For structured questions, use Claude Code's canonical `AskUserQuestion` shape with a `questions` array. Pi's Claude compatibility extension accepts the same shape, including `multiSelect`.
 - For Claude-style agents, use `Agent` with `subagent_type`, `prompt`, and optional `description`. Pi's Claude compatibility extension accepts those fields as aliases. Do not rewrite shared skills to Pi-only `agent` / `task` syntax.
 - Prefer prose such as "ask the user" when the exact interaction does not need a structured selector. Let the active harness choose its native question tool.
+- In Antigravity, map `AskUserQuestion` to `ask_question` and `Agent` to `invoke_subagent`.
 - Keep harness-specific behavior in clearly labeled branches instead of assuming Claude Code-only tools exist in Pi or Pi-only tools exist in Claude Code.
 
 Canonical structured-question example:
@@ -84,7 +85,7 @@ answers yourself. Jev is not a general code reviewer or a source of new facts.
 
 ## Web search
 
-The built-in `WebSearch` tool is denied. Web search goes through Keenable's API via the `keenable` CLI:
+In Claude Code, the built-in `WebSearch` tool is denied and web search goes through Keenable's API via the `keenable` CLI:
 
 ```bash
 keenable search "the query"                  # realtime, 10 results
@@ -93,6 +94,8 @@ keenable fetch <url> --prompt "what to pull out"  # server-side extraction of on
 ```
 
 Add `--json` to either for the raw response. The key lives at `~/.config/keenable/env` (mode 600) and resolves as `KEENABLE_API_KEY` → that file → direnv. It works in every project, with no direnv and no specific project checkout. Never pass it on the command line.
+
+**Antigravity (Gemini) exception:** Antigravity's built-in `search_web` tool is intentionally kept enabled rather than denied. On Google's models it invokes Google Search natively and returns strong results directly, so use `search_web` as the default in Antigravity and reach for `keenable` (CLI or MCP) when you want `keenable fetch` server-side extraction or `--mode pro` deep search.
 
 Use `keenable fetch` when you need real page text and `WebFetch` was blocked or returned a summary. `/research` is unaffected: its runner calls Keenable and five other providers directly.
 

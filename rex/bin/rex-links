@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""rex-links: the URLs an agent mentioned in one Rex terminal, newest first, as JSON.
+
+The data half of Shift+Cmd+K (the link_picker action in ~/.config/rex/modules/palette.lua).
+Ported from herdr-app-links, which was adapted from the openr plugin's candidates.py
+(wraithyy/herdr-openr, MIT; local copy and license in herdr/extensions/custom/herdr-openr
+of this repository).
+
+Like openr's links mode it reads the agent's own transcript, so URLs that Claude Code
+hides behind Markdown link text still show, and leaves out user messages, reasoning and
+tool output. Without a local transcript it falls back to the terminal's screen and
+scrollback.
+
+  claude  <config>/sessions/<pid>.json names the session; its transcript lives in
+          <config>/projects/<cwd slug>/<session>.jsonl (<config>: CLAUDE_CONFIG_DIR or ~/.claude)
+  codex   the rollout-*.jsonl under CODEX_HOME (or ~/.codex) that the process, or a process
+          in its group, has open (lsof). Stock Codex runs its native binary under node.
+  agy     the conversation UUID held open in AGY_HOME (or ~/.gemini/antigravity-cli) under
+          presence/<uuid>.lock or conversations/<uuid>.db, mapped to
+          brain/<uuid>/.system_generated/logs/transcript.jsonl.
+
+Rex reports a process's argv0 but never its other arguments, so the agent is recognised
+from what Rex does give: argv0, the script an interpreter runs, the invoked path, and the
+executable's own name and path.
+
+Usage: rex-links --block BLOCK [--lines 1000] [--history 3000]
+Prints {"source": "transcript"|"screen", "urls": [...]}.
+"""
+
+import argparse
+import collections
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+AGENTS = ("claude", "codex", "agy")
+SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs")
+REX_APP_BIN = "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+
+
+def rex_bin():
+	return os.environ.get("REX_BIN") or shutil.which("rex") or str(Path.home() / REX_APP_BIN)
+
+
+def rex(*args):
+	result = subprocess.run([rex_bin(), *args], capture_output=True, text=True, timeout=10)
+	if result.returncode != 0:
+		detail = (result.stderr or result.stdout).strip()
+		raise RuntimeError(detail or f"rex {' '.join(args[:2])} exited {result.returncode}")
+	return result.stdout
+
+
+def agent_kind(proc):
+	"""'claude', 'codex' or None, for a process as the terminal's process method describes it."""
+	if not proc:
+		return None
+	for key in ("script", "argv0", "invoked_path", "name", "path"):
+		name = Path((proc.get(key) or "").lstrip("-")).name
+		for suffix in SCRIPT_SUFFIXES:
+			if name.endswith(suffix):
+				name = name[: -len(suffix)]
+		if name in AGENTS:
+			return name
+	# Claude's native installer names the binary after its version; npm runs cli.js.
+	if "/claude/versions/" in (proc.get("path") or "") or "/@anthropic-ai/claude-code/" in (proc.get("script") or ""):
+		return "claude"
+	return None
+
+
+def claude_transcript(pid):
+	config = Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
+	try:
+		session = json.loads((config / "sessions" / f"{pid}.json").read_text())
+	except (OSError, ValueError):
+		return None
+	if not isinstance(session, dict) or session.get("pid", pid) != pid:
+		return None
+	sid = str(session.get("sessionId", ""))
+	if not re.fullmatch(r"[a-fA-F0-9-]{36}", sid):
+		return None
+	root = config / "projects"
+	exact = root / re.sub(r"[^a-zA-Z0-9-]", "-", str(session.get("cwd", ""))) / f"{sid}.jsonl"
+	if exact.is_file():
+		return exact
+	return next(root.glob(f"*/{sid}.jsonl"), None)
+
+
+def codex_transcript(pid):
+	root = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).resolve()
+	lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+	try:
+		# -p and -g together list the process and everything in its process group.
+		out = subprocess.run([lsof, "-p", str(pid), "-g", str(pid), "-Fn"], capture_output=True, text=True, timeout=5).stdout
+	except (OSError, subprocess.SubprocessError):
+		return None
+	for line in out.splitlines():
+		if line.startswith("n") and line.endswith(".jsonl"):
+			path = Path(line[1:])
+			if path.name.startswith("rollout-") and root in path.resolve().parents:
+				return path
+	return None
+
+
+def agy_transcript(pid):
+	root = Path(os.environ.get("AGY_HOME", str(Path.home() / ".gemini/antigravity-cli"))).resolve()
+	lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+	try:
+		out = subprocess.run([lsof, "-p", str(pid), "-g", str(pid), "-Fn"], capture_output=True, text=True, timeout=5).stdout
+	except (OSError, subprocess.SubprocessError):
+		return None
+	uuid_re = re.compile(r"([a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})")
+	for line in out.splitlines():
+		if not line.startswith("n"):
+			continue
+		path = Path(line[1:])
+		try:
+			resolved = path.resolve()
+		except OSError:
+			continue
+		if root not in resolved.parents:
+			continue
+		if resolved.name == "transcript.jsonl" and resolved.is_file():
+			return resolved
+		if resolved.parent.name in ("presence", "conversations"):
+			match = uuid_re.search(resolved.name)
+			if match:
+				candidate = root / "brain" / match.group(1) / ".system_generated" / "logs" / "transcript.jsonl"
+				if candidate.is_file():
+					return candidate
+	return None
+
+
+def messages(path, limit=1000):
+	"""Assistant text only, from the last `limit` records (openr's messages())."""
+	with path.open() as stream:
+		rows = collections.deque(stream, maxlen=limit)
+	for row in rows:
+		try:
+			record = json.loads(row)
+		except ValueError:  # a running agent may be halfway through a write
+			continue
+		if not isinstance(record, dict):
+			continue
+		if record.get("type") == "PLANNER_RESPONSE" and record.get("source") == "MODEL":
+			content = record.get("content")
+			if isinstance(content, str) and content:
+				yield content
+			continue
+		if record.get("type") == "response_item":
+			message = record.get("payload", {})
+			if message.get("type") != "message":
+				continue
+		elif record.get("type") == "assistant":
+			message = record.get("message", {})
+		else:
+			continue
+		if message.get("role") != "assistant":
+			continue
+		for part in message.get("content", []) or []:
+			if isinstance(part, dict) and part.get("type") in ("text", "output_text"):
+				yield part.get("text", "")
+
+
+def urls(text):
+	# Balanced parentheses are legal URL characters; strip only unmatched closers.
+	for match in re.finditer(r'https?://[^\s<>"`\x00-\x1f]+', text):
+		url = match.group().rstrip(".,;:!?")
+		while url and (url[-1] == "'" or any(
+			url.endswith(close) and url.count(close) > url.count(opening)
+			for opening, close in [("(", ")"), ("[", "]"), ("{", "}")]
+		)):
+			url = url[:-1]
+		if url:
+			yield url
+
+
+def newest_first(texts):
+	seen, out = set(), []
+	for text in reversed(list(texts)):
+		for url in reversed(list(urls(text))):
+			if url not in seen:
+				seen.add(url)
+				out.append(url)
+	return out
+
+
+def local_block(block):
+	"""True when the block's terminal runs on this machine, so its transcripts are here too."""
+	try:
+		me = json.loads(rex("whoami", "--json"))
+		found = json.loads(rex("block", "inspect", block, "-s", block, "--json"))
+	except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+		return False
+	host = (found.get("block") or {}).get("host_id")
+	return str(me.get("endpoint", "")).startswith("unix:") and bool(host) and host == me.get("host_id")
+
+
+def find(block, lines=1000, history=3000):
+	target = ("-s", block, "-b", block)
+	info = json.loads(rex("block", "call", *target, "process"))
+	fg = info.get("foreground") or {}
+	kind, pid = agent_kind(fg), fg.get("pid")
+	path = None
+	if kind and pid and local_block(block):
+		if kind == "claude":
+			path = claude_transcript(pid)
+		elif kind == "codex":
+			path = codex_transcript(pid)
+		elif kind == "agy":
+			path = agy_transcript(pid)
+	if path:
+		return {"source": "transcript", "urls": newest_first(messages(path, lines))}
+	# --unwrap joins the lines the terminal wrapped, so a long URL stays whole.
+	text = rex("capture", *target, "--trim", "--unwrap")
+	rows = text.splitlines()
+	return {"source": "screen", "urls": newest_first(rows[-history:] if history > 0 else rows)}
+
+
+def main(argv=None):
+	parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+	parser.add_argument("--block", required=True, help="the terminal's block ID")
+	parser.add_argument("--lines", type=int, default=1000, help="transcript records to read")
+	parser.add_argument("--history", type=int, default=3000, help="scrollback lines when there's no transcript")
+	args = parser.parse_args(argv)
+	print(json.dumps(find(args.block, args.lines, args.history)))
+
+
+if __name__ == "__main__":
+	try:
+		main()
+	except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+		print(f"rex-links: {error}", file=sys.stderr)
+		sys.exit(1)

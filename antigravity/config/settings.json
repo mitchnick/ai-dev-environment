@@ -1,0 +1,40 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/settings.json",
+  "agentMode": "auto",
+  "model": "Gemini 4 Neon (XHigh)",
+  "altScreenMode": "always",
+  "colorScheme": "dark",
+  "queuedMessages": "send-immediately",
+  "verbosity": "medium",
+  "showTips": false,
+  "showFeedbackSurvey": false,
+  "notifications": false,
+  "permissions": {
+    "allow": [
+      "command(keenable)",
+      "command(langsmith)",
+      "command(gaffer dev)",
+      "command(jev)"
+    ],
+    "deny": [
+      "read_file(.envrc)",
+      "command(git worktree add)",
+      "command(regex:git -C .* worktree add.*)",
+      "command(git stash)",
+      "command(regex:git -C .* stash.*)",
+      "command(direnv export)",
+      "command(direnv exec)",
+      "command(direnv show)",
+      "command(direnv dump)",
+      "command(direnv status)"
+    ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "~/.gemini/antigravity-cli/statusline.sh"
+  },
+  "title": {
+    "type": "command",
+    "command": "~/.gemini/antigravity-cli/title.sh"
+  }
+}
