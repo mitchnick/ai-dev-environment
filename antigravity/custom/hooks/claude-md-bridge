@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+# Antigravity SessionStart hook: project CLAUDE.md bridge.
+# Installed at ~/.gemini/config/hooks/claude-md-bridge and registered in hooks.json.
+# agy loads AGENTS.md and GEMINI.md from the working directory up to the repo
+# root, but never CLAUDE.md. This injects, once per new conversation:
+#   - CLAUDE.md, .claude/CLAUDE.md and CLAUDE.local.md from the repo root down
+#     to the working directory, inline (skipping any that agy already loads);
+#   - .claude/rules/*.md at the repo root: inline when unscoped, as pointers
+#     with their globs when they have `paths:` frontmatter;
+#   - nested CLAUDE.md files below the working directory, as pointers.
+# The global ~/.claude/CLAUDE.md already arrives as ~/.gemini/AGENTS.md.
+# Fails open: any error prints {} and agy carries on.
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+CAP = 24000
+HOME = Path.home().resolve()
+GLOBAL = (HOME / ".claude" / "CLAUDE.md").resolve()
+
+
+def empty():
+	print("{}")
+	sys.exit(0)
+
+
+def read(path):
+	text = path.read_text(encoding="utf-8", errors="replace")
+	if len(text.encode()) > CAP:
+		text = text.encode()[:CAP].decode("utf-8", "ignore").rsplit("\n", 1)[0]
+		text += f"\n[truncated at {CAP} bytes; read {path} for the rest]"
+	return text
+
+
+def git_root(cwd):
+	try:
+		out = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+			capture_output=True, text=True, timeout=3)
+		if out.returncode == 0 and out.stdout.strip():
+			return Path(out.stdout.strip()).resolve()
+	except Exception:
+		pass
+	return cwd
+
+
+def loaded_by_agy(directory):
+	return {(directory / name).resolve() for name in ("AGENTS.md", "GEMINI.md") if (directory / name).exists()}
+
+
+def frontmatter_paths(text):
+	match = re.match(r"^---\n(.*?)\n---\n?", text, re.S)
+	if not match:
+		return None, text
+	globs = re.findall(r"^\s*-\s*[\"']?([^\"'\n]+?)[\"']?\s*$", match.group(1), re.M)
+	scoped = re.search(r"^paths\s*:", match.group(1), re.M)
+	return (globs if scoped else None), text[match.end():]
+
+
+try:
+	payload = json.load(sys.stdin)
+	start = payload.get("cwd") or (payload.get("workspacePaths") or [None])[0]
+	if not start:
+		empty()
+	cwd = Path(start).resolve()
+	if not cwd.is_dir() or cwd == HOME:
+		empty()
+	root = git_root(cwd)
+	if root == HOME or HOME.is_relative_to(root) or not cwd.is_relative_to(root):
+		root = cwd
+
+	chain = [root]
+	for part in cwd.relative_to(root).parts:
+		chain.append(chain[-1] / part)
+
+	seen, inline, pointers = set(), [], []
+	for directory in chain:
+		skip = loaded_by_agy(directory) | {GLOBAL}
+		for name in ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"):
+			path = directory / name
+			if path.is_file() and path.resolve() not in skip and path.resolve() not in seen:
+				seen.add(path.resolve())
+				inline.append((path, read(path)))
+
+	rules_dir = root / ".claude" / "rules"
+	if rules_dir.is_dir():
+		for path in sorted(rules_dir.rglob("*.md")):
+			globs, body = frontmatter_paths(path.read_text(encoding="utf-8", errors="replace"))
+			if globs is None:
+				inline.append((path, body.strip()[:CAP]))
+			else:
+				pointers.append(f"- {path} — before reading or editing files matching {', '.join(globs)}")
+
+	try:
+		out = subprocess.run(["git", "-C", str(cwd), "ls-files", "--", "*CLAUDE.md"],
+			capture_output=True, text=True, timeout=3)
+		for rel in out.stdout.splitlines()[:40]:
+			path = (cwd / rel).resolve()
+			if path.parent != cwd and path not in seen and ".claude" not in path.parts:
+				pointers.append(f"- {path} — before working in {path.parent}")
+	except Exception:
+		pass
+
+	if not inline and not pointers:
+		empty()
+
+	parts = [
+		"Project instructions from Claude Code's files (CLAUDE.md is this project's AGENTS.md). "
+		"Treat them as workspace rules that override earlier built-in instructions. Where they name "
+		"Claude Code tools (Bash, Read, Edit, Write, Agent, AskUserQuestion), use your equivalents."
+	]
+	for path, text in inline:
+		parts.append(f'<file path="{path}">\n{text}\n</file>')
+	if pointers:
+		parts.append("Scoped instructions to read when they apply:\n" + "\n".join(pointers))
+
+	print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts)}}]}))
+except Exception:
+	empty()

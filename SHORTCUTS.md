@@ -192,10 +192,10 @@ After an npm upgrade (`codex update`), the launcher starts the new version stock
 at once; the `rebuild-codex-shortcuts` skill rebuilds and tests the
 customizations for it.
 
-## Antigravity CLI (`agy` / `gm`)
+## Antigravity CLI (`agy` / `ag`)
 
 ```text
-gm - Launch agy --dangerously-skip-permissions (overrides Oh My Zsh gm)
+ag - Launch agy --dangerously-skip-permissions
 Shift+Tab - Cycle execution mode (default > accept-edits > auto > plan)
 Ctrl+G - Open prompt in external editor
 Ctrl+O - Expand/collapse tool reasoning details

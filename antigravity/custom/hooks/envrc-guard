@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+# Antigravity PreToolUse hook: keep .envrc secrets out, mirroring Claude Code's deny list.
+# Installed at ~/.gemini/config/hooks/envrc-guard and registered in hooks.json.
+# settings.json denies read_file(.envrc), but command rules match by prefix, so
+# `cat .envrc`, `grep X .envrc` and the like still ran, even under `ag`
+# (--dangerously-skip-permissions). Deny rules and this hook hold in every mode.
+# Fails open on bad input, like every user hook in agy.
+import json
+import re
+import sys
+
+ENVRC = re.compile(r"(?:^|[\s/'\"=:<>|;&(])\.envrc[\w.-]*(?=$|[\s'\"/)|;&<>])")
+DIRENV_SECRETS = re.compile(r"\bdirenv\s+(?:export|exec|show|dump|status)\b")
+DIRENV_SAFE = re.compile(r"^\s*direnv\s+(?:allow|deny|reload|block|permit)(?:\s+\S*)?\s*$")
+PATH_KEY = re.compile(r"path|file|dir", re.I)
+
+
+def deny(reason):
+	print(json.dumps({"decision": "deny", "reason": reason}))
+	sys.exit(0)
+
+
+def strings(value, keys_ok):
+	if isinstance(value, dict):
+		for key, inner in value.items():
+			yield from strings(inner, keys_ok or bool(PATH_KEY.search(key)))
+	elif isinstance(value, list):
+		for inner in value:
+			yield from strings(inner, keys_ok)
+	elif isinstance(value, str) and keys_ok:
+		yield value
+
+
+try:
+	payload = json.load(sys.stdin)
+	call = payload.get("toolCall") or {}
+	name = call.get("name") or ""
+	args = call.get("args") or {}
+	if isinstance(args, str):
+		args = json.loads(args)
+except Exception:
+	print("{}")
+	sys.exit(0)
+
+if name == "run_command":
+	command = str(args.get("CommandLine") or "")
+	if DIRENV_SECRETS.search(command):
+		deny("direnv export/exec/show/dump/status prints secrets; it is blocked here, as in Claude Code.")
+	if ENVRC.search(command) and not DIRENV_SAFE.match(command):
+		deny(".envrc holds secrets: commands that read or touch it are blocked here, as in Claude Code.")
+else:
+	for text in strings(args, False):
+		if ENVRC.search(text) or text.strip() == ".envrc":
+			deny(".envrc holds secrets: tools may not read or change it here, as in Claude Code.")
+
+print("{}")
