@@ -308,9 +308,18 @@ new_config "$AI_ENV_REPO/antigravity/config/settings.json" "$HOME/.gemini/antigr
 put_file "$AI_ENV_REPO/antigravity/custom/statusline/statusline.sh" "$HOME/.gemini/antigravity-cli/statusline.sh"
 put_file "$AI_ENV_REPO/antigravity/custom/statusline/title.sh" "$HOME/.gemini/antigravity-cli/title.sh"
 chmod +x "$HOME/.gemini/antigravity-cli/statusline.sh" "$HOME/.gemini/antigravity-cli/title.sh"
+for hook in envrc-guard claude-md-bridge; do
+  put_file "$AI_ENV_REPO/antigravity/custom/hooks/$hook" "$HOME/.gemini/config/hooks/$hook"
+  chmod +x "$HOME/.gemini/config/hooks/$hook"
+done
+new_config "$AI_ENV_REPO/antigravity/config/hooks.json" "$HOME/.gemini/config/hooks.json"
+printf '%s' '{"toolCall":{"name":"run_command","args":{"CommandLine":"cat .envrc"}}}' \
+  | "$HOME/.gemini/config/hooks/envrc-guard" | grep -q '"deny"' && echo "envrc-guard OK"
 ```
 
-Add `antigravity/config/aliases.sh` (`gm="agy --dangerously-skip-permissions"`, overriding Oh My Zsh's `gm='git merge'`) to `~/.zshrc` if you want the permission-bypass alias. Antigravity keeps built-in `search_web` enabled (unlike Claude Code's `WebSearch` deny) so Gemini calls Google Search natively. MCP servers (`agy mcp add ...`), local hooks (`~/.gemini/config/hooks.json`), and `~/.gemini/config/skills.json` are excluded from this repo and configured per machine.
+If `~/.gemini/config/hooks.json` already exists, `new_config` stops; add the `envrc-guard` and `claude-md-bridge` entries to it and keep the others. To check the bridge, start agy in a project with a `CLAUDE.md` and ask whether that file is in its context.
+
+Add `antigravity/config/aliases.sh` (`ag="agy --dangerously-skip-permissions"`) to `~/.zshrc` if you want the permission-bypass alias. Antigravity keeps built-in `search_web` enabled (unlike Claude Code's `WebSearch` deny) so Gemini calls Google Search natively. MCP servers (`agy mcp add ...`; sign in to OAuth servers with `/mcp` inside agy), other local hooks, and `~/.gemini/config/skills.json` are excluded from this repo and configured per machine. agy already finds global skills in `~/.agents/skills` and project skills through `.agents/skills`.
 
 ## 6. Install the Herdr app setup
 
@@ -949,6 +958,7 @@ Use this table when adding files. Every new runtime file, dependency, or config 
 | `rex/tests/` | stay in the repo; run from `rex/tests` | R |
 | `herdr-app/home/` | copied into `~/.config/herdr-app/`; `settings.json` and `keys.json` merged, never symlinked | 6, 7, 11 |
 | `herdr-app/bin/` | `~/.local/bin/` | 6, 11 |
+| `antigravity/config/`, `antigravity/custom/` | `~/.gemini/antigravity-cli/` (settings, status line, title), `~/.gemini/config/` (hooks); alias via shell config | 5, 7 |
 | `herdr-app/automations/` | `~/.config/herdr/plugins/config/dnzzl.automations/`; login service optional | 6, 10 |
 | `herdr-app/servers.example.json` | the start of `~/.config/herdr-app-servers/projects.json`, which becomes the owner's own | 6 |
 | Upstream git-graph and automations (pinned, not in this repo) | mod folders copied into `~/.config/herdr-app/mods/`; CLI copied to `~/.local/bin/` | 6, 10, 11 |

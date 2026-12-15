@@ -1,0 +1,25 @@
+{
+  "envrc-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.gemini/config/hooks/envrc-guard",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "claude-md-bridge": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "~/.gemini/config/hooks/claude-md-bridge",
+        "timeout": 10
+      }
+    ]
+  }
+}
