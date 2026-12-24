@@ -310,7 +310,7 @@ put_file "$AI_ENV_REPO/antigravity/custom/statusline/title.sh" "$HOME/.gemini/an
 chmod +x "$HOME/.gemini/antigravity-cli/statusline.sh" "$HOME/.gemini/antigravity-cli/title.sh"
 ```
 
-Add `antigravity/config/aliases.sh` (`gm="agy --dangerously-skip-permissions"`, overriding Oh My Zsh's `gm='git merge'`) to `~/.zshrc` if you want the permission-bypass alias. Antigravity keeps built-in `search_web` enabled (unlike Claude Code's `WebSearch` deny) so Gemini calls Google Search natively. MCP servers (`agy mcp add ...`), local hooks (`~/.gemini/config/hooks.json`), and `~/.gemini/config/skills.json` are excluded from this repo and configured per machine.
+Add `antigravity/config/aliases.sh` (`ag="agy --dangerously-skip-permissions"`) to `~/.zshrc` if you want the permission-bypass alias. Antigravity keeps built-in `search_web` enabled (unlike Claude Code's `WebSearch` deny) so Gemini calls Google Search natively. MCP servers (`agy mcp add ...`), local hooks (`~/.gemini/config/hooks.json`), and `~/.gemini/config/skills.json` are excluded from this repo and configured per machine.
 
 ## 6. Install the Herdr app setup
 

@@ -36,11 +36,11 @@ you use that shared file locally.
 
 The shared Cmd+Shift+E shortcut cycles through every supported effort level
 with the [managed shortcut patch](patches/README.md), which also restores
-Cmd+E's model picker. The launcher follows the installed npm version: after an
-upgrade it applies the patch, builds, runs the TUI tests, and activates matching
-helpers before starting Codex. `codex update` upgrades npm and does the same
-verification. Compatible upgrades need no manual patch reinstall. An incompatible
-patch or failed test produces an explicit error and preserves the previous build.
+Cmd+E's model picker. The launcher follows the installed npm version. After
+an upgrade it starts stock Codex immediately if no tested build matches.
+Launching and `codex update` never compile anything. To restore both shortcuts,
+run the `rebuild-codex-shortcuts` skill. It builds and tests the patched CLI
+using temporary Cargo directories and preserves the previous installation.
 Hook integrations are excluded under this repository's sharing policy.
 
 ## Local skills shared with Claude Code

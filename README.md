@@ -11,7 +11,7 @@ See [Shortcuts](SHORTCUTS.md) for a copyable cheat sheet of Rex, Herdr, Ghostty,
 | [`rex/`](rex/) | Rex: the Herdr app's keys and customizations ported as config, Lua actions, helper scripts and tests |
 | [`claude-code/`](claude-code/) | Preferences, global instructions, keybindings, aliases, statusline, workflow, plugins |
 | [`codex/`](codex/) | Model and reasoning preferences, terminal display, keybindings, theme, aliases, shared global instructions |
-| [`antigravity/`](antigravity/) | Antigravity CLI (`agy`) preferences, permissions, `gm` alias, statusline, terminal title, shared global instructions |
+| [`antigravity/`](antigravity/) | Antigravity CLI (`agy`) preferences, permissions, `ag` alias, statusline, terminal title, shared global instructions |
 | [`pi/`](pi/) | Preferences, keybindings, theme, custom extensions, helpers, npm extensions |
 | [`herdr-app/`](herdr-app/) | The Herdr desktop app: settings, keybindings, theme, layout, mods, helper scripts, automations config |
 | [`herdr/`](herdr/) | **Legacy** Herdr 0.9.0 TUI: preferences, keybindings, custom plugins, helpers, patches, external plugin |
@@ -30,4 +30,4 @@ See [Shortcuts](SHORTCUTS.md) for a copyable cheat sheet of Rex, Herdr, Ghostty,
 
 Copy only the files you want. Review paths and dependencies first.
 
-> `cc` uses `--dangerously-skip-permissions`; `cx` uses `--dangerously-bypass-approvals-and-sandbox`; `gm` uses `agy --dangerously-skip-permissions`. Do not use these shortcuts unless you accept those risks.
+> `cc` uses `--dangerously-skip-permissions`; `cx` uses `--dangerously-bypass-approvals-and-sandbox`; `ag` uses `agy --dangerously-skip-permissions`. Do not use these shortcuts unless you accept those risks.

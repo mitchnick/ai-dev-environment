@@ -16,8 +16,9 @@ Run everything from the `ai-dev-environment` checkout
 `python3 codex/scripts/rebuild-shortcuts.py <step> [ATTEMPT]`. `prepare` prints
 the attempt directory as its last line, and every later step takes it.
 
-`build` takes about 15 minutes. `test` takes about 5, compiling the test
-binaries included; the suite alone ran in under 3 minutes for 0.164.0. Both can
+Allow an hour or more for a cold build and tests. Each compile or test step
+uses a temporary Cargo target and disables incremental compilation. Keep these
+settings when comparing against unpatched upstream. Both `build` and `test` can
 run longer than a foreground command's time limit: run them in the background
 (Claude Code's `run_in_background`, or a Codex background terminal) and wait
 for them to exit.
@@ -46,9 +47,9 @@ for them to exit.
    - `save ATTEMPT` writes the port to `codex/patches/model-effort.patch`.
      Then run `prepare` again. The saved patch must apply to a fresh clone, and
      that new attempt is the one you build.
-3. **Build.** `build ATTEMPT` formats the TUI crate, then builds the optimized
-   release CLI and the debug CLI that the TUI tests use.
-4. **Gate.** `test ATTEMPT` runs every check that must pass, in order:
+3. **Build.** `build ATTEMPT` formats the TUI crate and builds the optimized
+   CLI. Only `ATTEMPT/candidate/codex` survives from the Cargo output.
+4. **Gate.** `test ATTEMPT` builds the debug CLI and runs every check in order.
    1. the six personal-shortcut tests;
    2. upstream's full `codex-tui` suite, six tests at a time; a test that fails is
       rerun alone, and one that fails alone fails the gate;
@@ -65,7 +66,8 @@ for them to exit.
 5. **Install.** `install ATTEMPT` refuses unless the gate passed for this binary,
    npm still has the attempt's version and the patch is unchanged. It then
    installs the build beside the earlier releases, switches `current`, and runs
-   `check-shortcuts.py`, which must print `OK`.
+   `check-shortcuts.py`, which must print `OK`. A successful check removes
+   the temporary candidate binary.
 6. **Report.** Give the installed version, any tests that passed only when rerun
    alone, and whether you ported the patch. A ported patch is an uncommitted
    change to `codex/patches/model-effort.patch`; leave it for the person to

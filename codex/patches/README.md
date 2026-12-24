@@ -17,7 +17,7 @@ To bring the shortcuts to that version, ask an agent (Claude Code or Codex) to
 run the skill ([`codex/skills/rebuild-codex-shortcuts/SKILL.md`](../skills/rebuild-codex-shortcuts/SKILL.md)).
 It drives `codex/scripts/rebuild-shortcuts.py` through five steps: prepare a fresh
 clone of the release, port the patch if it no longer applies, build, gate, and
-install. It takes about 20 minutes in the background, nearly all of it compiling.
+install. Allow an hour or more for a cold build and tests.
 The build counts as done only when every gate passes:
 
 | Gate | Passes when |
@@ -48,10 +48,23 @@ Each launch compares npm, the installed customization fingerprint, and the patch
 hash. The fingerprint leaves out the volume's device number, which macOS
 renumbers at boot, so a restart never selects stock. Once they match, the
 launcher starts the customized build; otherwise it starts stock. Either way it
-does no network access or compilation. Build dependencies
-are cached in `~/.local/share/codex-shortcuts/target`; source attempts are retained
-under `builds/` for diagnosis. The capability manifest keeps the shortcut router
+does no network access or compilation. The capability manifest keeps the shortcut router
 working for both existing and upgraded sessions.
+
+### Disk use during a rebuild
+
+Each compile or test step creates a temporary `cargo-*` directory under
+`~/.local/share/codex-shortcuts/` with incremental compilation disabled.
+The step removes its directory on success, ordinary failure or Ctrl+C.
+The release build keeps only `builds/<attempt>/candidate/codex` for testing
+and installation. The test step builds the debug CLI and shares its temporary
+directory across the shortcut tests, full suite and retries. The installer
+removes the candidate after the installed copy passes its health check.
+
+Source attempts, helper snapshots and reports remain under `builds/` for
+diagnosis. Installed bundles stay in `releases/` for running sessions.
+An abrupt machine shutdown or forced kill can leave a temporary directory
+behind. Check that no rebuild is active before inspecting any leftovers.
 
 For globally configured MCP servers whose tokens normally come from a project's
 dotenv file, `~/.codex/launcher-env.json` can map selected environment-variable
