@@ -5,10 +5,12 @@ The rebuild-codex-shortcuts skill runs these in order:
   prepare                  clone the release, snapshot npm's helpers, apply the patch
   save ATTEMPT             write a port made in ATTEMPT's source back to the patch
   shortcut-tests ATTEMPT   run only the personal shortcut tests (while porting)
-  build ATTEMPT            build the release CLI and the debug CLI the TUI tests use
-  test ATTEMPT             the gate: every check that must pass before installing
+  build ATTEMPT            build the optimized CLI for this attempt
+  test ATTEMPT             build the debug CLI and run every check before installing
   install ATTEMPT          install the gated build and run the health check
 """
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -45,12 +47,14 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+@contextmanager
 def build_environment(root):
+    """Keep Cargo output for one step only, including on failed builds and tests."""
     env = os.environ.copy()
     env.pop("NO_COLOR", None)
     env.update({
         "PATH": str(Path.home() / ".cargo/bin") + os.pathsep + env.get("PATH", ""),
-        "CARGO_TARGET_DIR": str(root / "target"),
+        "CARGO_INCREMENTAL": "0",
         "CARGO_BUILD_JOBS": str(BUILD_JOBS),
         "CARGO_PROFILE_RELEASE_DEBUG": "0",
         "CARGO_PROFILE_RELEASE_LTO": "false",
@@ -61,7 +65,9 @@ def build_environment(root):
     for command in ("cargo", "just", "cargo-nextest"):
         if not shutil.which(command, path=env["PATH"]):
             raise RuntimeError(f"Missing build prerequisite: {command}")
-    return env
+    with tempfile.TemporaryDirectory(prefix="cargo-", dir=root) as target:
+        env["CARGO_TARGET_DIR"] = target
+        yield env
 
 
 def prepare(root):
@@ -100,13 +106,24 @@ def save(attempt):
     print(f"Saved {updater.PATCH}. Prepare again to apply it to a fresh clone.")
 
 
+def candidate_binary(attempt):
+    directory = attempt / "candidate"
+    if directory.is_symlink() or (directory / "codex").is_symlink():
+        raise RuntimeError("Expected a local build candidate, found a symlink")
+    return directory / "codex"
+
+
 def build(attempt, root):
     rust = attempt / "source/codex-rs"
-    env = build_environment(root)
-    run(["cargo", "fmt", "-p", "codex-tui", "--", "--config", "imports_granularity=Item"], cwd=rust, env=env)
-    # Ship an optimized CLI; upstream TUI snapshots assume debug-mode commands.
-    run(["cargo", "build", "--release", "-p", "codex-cli"], cwd=rust, env=env)
-    run(["cargo", "build", "-p", "codex-cli"], cwd=rust, env=env)
+    candidate = candidate_binary(attempt)
+    (attempt / "gate.json").unlink(missing_ok=True)
+    candidate.unlink(missing_ok=True)
+    with build_environment(root) as env:
+        run(["cargo", "fmt", "-p", "codex-tui", "--", "--config", "imports_granularity=Item"], cwd=rust, env=env)
+        run(["cargo", "build", "--release", "-p", "codex-cli"], cwd=rust, env=env)
+        # Only the executable needs to survive until the gate and install.
+        candidate.parent.mkdir(exist_ok=True)
+        (Path(env["CARGO_TARGET_DIR"]) / "release/codex").replace(candidate)
 
 
 def tui_tests(attempt, env, *args):
@@ -121,15 +138,21 @@ def failures(attempt):
                    if case.find("failure") is not None or case.find("error") is not None})
 
 
-def shortcut_tests(attempt, root):
-    if tui_tests(attempt, build_environment(root), "-E", SHORTCUT_TESTS):
+def shortcut_tests(attempt, env):
+    if tui_tests(attempt, env, "-E", SHORTCUT_TESTS):
         raise RuntimeError("The personal shortcut tests failed")
 
 
-def gate(attempt, root):
-    env = build_environment(root)
+def port_tests(attempt, root):
+    with build_environment(root) as env:
+        shortcut_tests(attempt, env)
+
+
+def test_tui(attempt, env):
+    # Upstream snapshots assume debug-mode commands. Share one target across all retries.
+    run(["cargo", "build", "-p", "codex-cli"], cwd=attempt / "source/codex-rs", env=env)
     print("[codex customizations] Gate 1/4: personal shortcut tests", file=sys.stderr)
-    shortcut_tests(attempt, root)
+    shortcut_tests(attempt, env)
     print("[codex customizations] Gate 2/4: the TUI suite", file=sys.stderr)
     if tui_tests(attempt, env, "--test-threads", str(TEST_THREADS)):
         failed = failures(attempt)
@@ -139,6 +162,15 @@ def gate(attempt, root):
         if tui_tests(attempt, env, "--test-threads", "1", "-E", " | ".join(f"test(={name})" for name in failed)):
             raise RuntimeError("These TUI tests fail even alone: " + ", ".join(failures(attempt)))
         print("[codex customizations] Passed alone: " + ", ".join(failed), file=sys.stderr)
+
+
+def gate(attempt, root):
+    (attempt / "gate.json").unlink(missing_ok=True)
+    binary = candidate_binary(attempt)
+    if not binary.is_file():
+        raise RuntimeError("Run build for this attempt before test")
+    with build_environment(root) as env:
+        test_tui(attempt, env)
     print("[codex customizations] Gate 3/4: launcher, installer and rebuild tests", file=sys.stderr)
     run([SYSTEM_PYTHON, "-B", "-m", "unittest", "discover", "-s", SCRIPTS])
     print("[codex customizations] Gate 4/4: Herdr shortcut router tests", file=sys.stderr)
@@ -146,7 +178,7 @@ def gate(attempt, root):
          "-p", "test_cycle_effort.py"])
     record = {"version": json.loads((attempt / "attempt.json").read_text())["version"],
               "patch_sha256": sha256(attempt / "customizations.patch"),
-              "binary_sha256": sha256(root / "target/release/codex")}
+              "binary_sha256": sha256(binary)}
     installer.atomic_text(attempt / "gate.json", json.dumps(record, indent=2) + "\n")
     print(f"Gate passed for Codex {record['version']}. Install with: install {attempt}")
 
@@ -156,7 +188,7 @@ def install(attempt, root, home):
         record = json.loads((attempt / "gate.json").read_text())
     except FileNotFoundError:
         raise RuntimeError("This attempt has not passed the gate; run test first") from None
-    binary = root / "target/release/codex"
+    binary = candidate_binary(attempt)
     version, _vendor = updater.installed_package()
     if record["binary_sha256"] != sha256(binary):
         raise RuntimeError("The release binary changed after its gate; build and test this attempt again")
@@ -167,6 +199,7 @@ def install(attempt, root, home):
     installer.atomic_text(root / "npm.json", json.dumps({"npm": updater.npm_installation()[0]}) + "\n")
     installer.install(binary, attempt / "vendor", home, patch_hash=record["patch_sha256"])
     run([SYSTEM_PYTHON, SCRIPTS / "check-shortcuts.py"])
+    binary.unlink()
 
 
 def main():
@@ -175,7 +208,7 @@ def main():
     root = home / ".local/share/codex-shortcuts"
     steps = {
         "save": save,
-        "shortcut-tests": lambda attempt: shortcut_tests(attempt, root),
+        "shortcut-tests": lambda attempt: port_tests(attempt, root),
         "build": lambda attempt: build(attempt, root),
         "test": lambda attempt: gate(attempt, root),
         "install": lambda attempt: install(attempt, root, home),
@@ -184,7 +217,15 @@ def main():
         if args == ["prepare"]:
             return prepare(root)
         if len(args) == 2 and args[0] in steps:
-            steps[args[0]](Path(args[1]).resolve())
+            attempt = Path(args[1]).resolve()
+            if attempt.parent != root / "builds" or not (attempt / "attempt.json").is_file():
+                raise RuntimeError("Use the attempt directory printed by prepare")
+            with (root / "rebuild.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError("Another shortcut rebuild step is running") from None
+                steps[args[0]](attempt)
             return 0
     except (OSError, ValueError, RuntimeError, ET.ParseError, subprocess.CalledProcessError) as error:
         print(f"[codex customizations] {args[0]} failed: {error}", file=sys.stderr)
