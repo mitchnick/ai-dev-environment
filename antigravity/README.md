@@ -4,7 +4,7 @@
 
 - `config/settings.json` — sanitized CLI preferences, permissions, status line, and terminal title; trusted workspaces, hooks, and MCP servers are excluded
 - `config/AGENTS.md` — symlink to the shared global instructions (`claude-code/config/CLAUDE.md`), installed at `~/.gemini/AGENTS.md`
-- `config/aliases.sh` — `gm` alias (`agy --dangerously-skip-permissions`; overrides Oh My Zsh's `gm='git merge'`)
+- `config/aliases.sh` — `ag` alias (`agy --dangerously-skip-permissions`)
 
 ## Why built-in `search_web` is kept enabled
 
